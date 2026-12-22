@@ -71,14 +71,17 @@ jobs:
       - name: Monitor / retrain
         # not always(): a cancelled run, or a failed setup before the refresh, must not run it
         if: ${{ success() || steps.refresh.outcome == 'failure' }}
+        env:
+          MODE: ${{ inputs.mode || 'auto' }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           FLAGS=""
-          case "${{ inputs.mode || 'auto' }}" in
+          case "$MODE" in
             check-only) FLAGS="--check-only" ;;
             force)      FLAGS="--force" ;;
           esac
-          if [ "${{ inputs.dry_run }}" = "true" ]; then FLAGS="$FLAGS --dry-run"; fi
-          if [ "${{ github.event_name }}" != "workflow_dispatch" ]; then FLAGS="$FLAGS --once-per-day"; fi
+          if [ "$DRY_RUN" = "true" ]; then FLAGS="$FLAGS --dry-run"; fi
+          if [ "$GITHUB_EVENT_NAME" != "workflow_dispatch" ]; then FLAGS="$FLAGS --once-per-day"; fi
           python -m src.monitoring.retrain $FLAGS
 
       - name: Champion after this run

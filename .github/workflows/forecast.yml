@@ -62,7 +62,10 @@ jobs:
 
       - name: Day-ahead forecast -> database
         if: ${{ success() || steps.refresh.outcome == 'failure' }}
+        env:
+          FORCE: ${{ inputs.force }}
+          HOURS: ${{ inputs.hours || '24' }}
         run: |
           FLAGS="--once-per-day"
-          if [ "${{ inputs.force }}" = "true" ]; then FLAGS=""; fi
-          python -m src.serving.batch_forecast --hours "${{ inputs.hours || '24' }}" $FLAGS
+          if [ "$FORCE" = "true" ]; then FLAGS=""; fi
+          python -m src.serving.batch_forecast --hours "$HOURS" $FLAGS

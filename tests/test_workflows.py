@@ -1,4 +1,4 @@
-"""GitHub Actions workflow contracts (offline): structure, secrets, schedules, lean ingest."""
+"""GitHub Actions workflow contracts (offline): structure, secrets, inputs, schedules, lean ingest."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 import yaml
@@ -14,6 +15,7 @@ import yaml
 from config.settings import PROJECT_ROOT
 
 WORKFLOWS = PROJECT_ROOT / ".github" / "workflows"
+ACTIONS = PROJECT_ROOT / ".github" / "actions"
 SETUP_ACTION = "./.github/actions/setup"
 SCHEDULED = {"ingest.yml", "forecast.yml", "monitor_retrain.yml"}
 HEAVY_MODULES = (
@@ -49,6 +51,19 @@ def run_lines(wf: dict) -> str:
 def setup_step(wf: dict) -> dict:
     """The shared setup step (secret check, Python, dependencies) every DB job uses."""
     return next(s for s in steps(wf) if s.get("uses") == SETUP_ACTION)
+
+
+def scripts(path: Path) -> list[tuple[str, str]]:
+    """(step name, script) of every ``run:`` block in a workflow or a local action."""
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    step_lists = [job.get("steps", []) for job in data.get("jobs", {}).values()]  # a workflow
+    step_lists.append(data.get("runs", {}).get("steps", []))  # an action
+    return [
+        (step.get("name", f"step {n}"), step["run"])
+        for step_list in step_lists
+        for n, step in enumerate(step_list, start=1)
+        if "run" in step
+    ]
 
 
 @pytest.mark.parametrize("name", sorted(SCHEDULED | {"bootstrap.yml", "ci.yml"}))
@@ -87,14 +102,11 @@ def test_bootstrap_can_evaluate_a_horizon_without_touching_production() -> None:
     """promote=false trains + backtests only: no registration, no forecast, no monitoring event."""
     by_name = {s.get("name", ""): s for s in steps(load("bootstrap.yml"))}
     train_step = next(s for n, s in by_name.items() if n.startswith("Train"))
-    assert '--horizon "${{ inputs.horizon }}"' in train_step["run"]
+    assert '--horizon "$HORIZON"' in train_step["run"]
     backtest = next(s for n, s in by_name.items() if n.startswith("Out-of-sample backtest"))
-    assert "!inputs.promote" in backtest["if"] and "--horizon" in backtest["run"]
+    assert "!inputs.promote" in backtest["if"] and '--horizon "$HORIZON"' in backtest["run"]
     # the champion's horizon gets the fair backtest (issue-time weather, src.monitoring.fair_backtest)
-    assert (
-        'if [ "${{ inputs.horizon }}" = "d_plus_1" ]; then FLAGS="--fair-weather"; fi'
-        in backtest["run"]
-    )
+    assert 'if [ "$HORIZON" = "d_plus_1" ]; then FLAGS="--fair-weather"; fi' in backtest["run"]
     assert backtest["run"].rstrip().endswith("$FLAGS")
     for prefix in ("Register", "First forecast", "Monitoring check"):
         step = next(s for n, s in by_name.items() if n.startswith(prefix))
@@ -121,6 +133,47 @@ def test_jobs_use_secrets_and_never_hardcode_them(name: str) -> None:
     names = [s.get("uses", s.get("name")) for s in steps(wf)]
     assert names.index(SETUP_ACTION) == 1  # right after the checkout
     assert job.get("permissions", wf.get("permissions")) == {"contents": "read"}
+
+
+def test_no_script_contains_an_expression() -> None:
+    """GitHub fills in ``${{ }}`` before the shell reads a script, so a value belongs in
+    ``env:``, where it stays data. ``if:``, ``env:`` and ``with:`` involve no shell."""
+    files = [*WORKFLOWS.iterdir(), *ACTIONS.rglob("action.*")]
+    files = sorted(p for p in files if p.suffix in {".yml", ".yaml"})
+    # the search found the files it is meant to check
+    assert {p.name for p in files} >= SCHEDULED | {"bootstrap.yml", "ci.yml", "action.yml"}
+    found = [
+        f"{path.relative_to(PROJECT_ROOT).as_posix()}: step '{step}'"
+        for path in files
+        for step, script in scripts(path)
+        if "${{" in script
+    ]
+    assert not found, "pass these values through `env:` instead:\n" + "\n".join(found)
+
+
+@pytest.mark.parametrize(
+    ("name", "command", "var", "value"),
+    [
+        ("bootstrap.yml", "src.data.ingest --backfill", "START", "${{ inputs.start }}"),
+        ("bootstrap.yml", "src.models.train", "HORIZON", "${{ inputs.horizon }}"),
+        ("bootstrap.yml", "--backtest-days 365", "HORIZON", "${{ inputs.horizon }}"),
+        ("ingest.yml", "--gap-scan daily", "SOURCES", "${{ inputs.sources || 'smard,weather' }}"),
+        ("ingest.yml", "--backfill", "SOURCES", "${{ inputs.sources }}"),
+        ("ingest.yml", "--backfill", "START", "${{ inputs.start }}"),
+        ("forecast.yml", "src.serving.batch_forecast", "HOURS", "${{ inputs.hours || '24' }}"),
+        ("forecast.yml", "src.serving.batch_forecast", "FORCE", "${{ inputs.force }}"),
+        ("monitor_retrain.yml", "src.monitoring.retrain", "MODE", "${{ inputs.mode || 'auto' }}"),
+        ("monitor_retrain.yml", "src.monitoring.retrain", "DRY_RUN", "${{ inputs.dry_run }}"),
+    ],
+)
+def test_inputs_reach_the_scripts_as_quoted_variables(
+    name: str, command: str, var: str, value: str
+) -> None:
+    """A scheduled run has no inputs, so the defaults it needs are in the ``env:`` values."""
+    step = next(s for s in steps(load(name)) if command in s.get("run", ""))
+    assert step["env"][var] == value
+    uses = step["run"].count(f"${var}")
+    assert uses > 0 and uses == step["run"].count(f'"${var}"')  # always in double quotes
 
 
 @pytest.mark.parametrize("name", sorted(SCHEDULED))
@@ -200,12 +253,15 @@ def test_daily_jobs_run_once_per_day_and_monitor_follows_the_forecast() -> None:
     assert fc["name"] == "forecast"  # workflow_run below matches on this name
     assert fc["on"]["workflow_dispatch"]["inputs"]["force"]["type"] == "boolean"
     fc_text = run_lines(fc)
-    assert 'FLAGS="--once-per-day"' in fc_text and "inputs.force" in fc_text
+    assert 'FLAGS="--once-per-day"' in fc_text
+    assert 'if [ "$FORCE" = "true" ]; then FLAGS=""; fi' in fc_text
+    assert fc_text.rstrip().endswith("$FLAGS")
 
     mon = load("monitor_retrain.yml")
     assert mon["on"]["workflow_run"] == {"workflows": ["forecast"], "types": ["completed"]}
     mon_text = run_lines(mon)
-    assert "--once-per-day" in mon_text and '!= "workflow_dispatch"' in mon_text
+    assert "--once-per-day" in mon_text
+    assert '"$GITHUB_EVENT_NAME" != "workflow_dispatch"' in mon_text
 
 
 def test_forecast_still_runs_when_only_the_refresh_failed() -> None:
@@ -246,7 +302,8 @@ def test_ingest_workflow_installs_only_the_lean_requirements() -> None:
     assert "pip install" not in text
     (job,) = wf["jobs"].values()
     assert job["env"]["PYTHONPATH"] == "."
-    assert "python -m src.data.ingest --backfill" in text
+    # without a start date there is no --start at all, not an empty one
+    assert 'python -m src.data.ingest --backfill ${START:+--start "$START"} --sources' in text
     assert "python -m src.data.ingest --gap-scan daily --sources" in text
 
 

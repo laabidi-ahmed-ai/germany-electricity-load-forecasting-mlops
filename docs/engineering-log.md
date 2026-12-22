@@ -41,7 +41,7 @@ The system went live on 17 September 2026. Some problems only show up when a sys
 
 **The fix.**
 
-- An **external scheduler** (cron-job.org, free) calls GitHub's `workflow_dispatch` API on time: `ingest` every hour, `forecast` at 05:40 UTC. It uses a fine-grained token that can only run this repository's workflows. GitHub's cron stays as a backup.
+- An **external scheduler** (cron-job.org, free) calls GitHub's `workflow_dispatch` API on time: `ingest` every hour, `forecast` at 05:40 UTC. It uses a fine-grained token for this repository's Actions only. GitHub's cron stays as a backup.
 - **`monitor-retrain` is chained** to the forecast (`workflow_run`), so it starts the moment the forecast finishes instead of guessing a time slot. A later cron remains as a backup.
 - **Once-per-day guards** (`batch_forecast --once-per-day`, `retrain --once-per-day`): a late backup run sees that today's forecast / monitoring pass already exists and exits without doing anything. Without them, the backup would re-issue the forecast at midday and bring back problem 2. A manual run with `force` still re-forecasts on purpose.
 
