@@ -63,7 +63,7 @@ class City:
 
 
 # Representative German cities; their average approximates the national driver of
-# demand. The *target* is always the national load (README §7), weather is input.
+# demand. The *target* is always the national load (docs/design.md §4), weather is input.
 GERMAN_CITIES: tuple[City, ...] = (
     City("Berlin", 52.5200, 13.4050),
     City("Hamburg", 53.5511, 10.0000),

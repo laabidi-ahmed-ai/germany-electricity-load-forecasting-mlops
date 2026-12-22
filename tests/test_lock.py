@@ -66,7 +66,7 @@ def test_every_declared_dependency_is_locked_within_its_bounds(requirement: str)
 
 
 def test_lock_keeps_the_known_breaking_majors_out() -> None:
-    """The two caps from the October incidents (README §16.2) hold in the lock too."""
+    """The two caps from the October incidents (docs/engineering-log.md §2) hold in the lock too."""
     pins = locked_versions()
     assert all(v < Version("3") for v in pins["pandas"])
     assert all(v < Version("2.5") for v in pins["numpy"])

@@ -1,5 +1,5 @@
 # Daily day-ahead forecast: champion model (from the DB export) -> load_forecast_model.
-# Refreshes actuals itself so it never forecasts on stale data. README §3 / §14 / §16.
+# Refreshes actuals itself, so it never forecasts on stale data (docs/design.md §2).
 #
 # Started on time at 05:40 UTC by an external scheduler calling workflow_dispatch
 # (docs/operations.md): GitHub's own cron ran this job 5-8 h late every day. The cron
@@ -51,7 +51,7 @@ jobs:
       # A failed refresh (e.g. Open-Meteo down) still forecasts from what is stored, and
       # the job still ends red. batch_forecast refuses stale or gappy load and fetches
       # missing target-day weather itself; if that fetch fails or is invalid, it forecasts
-      # with the stored weather (NaN where missing) - weather never stops it (README §16.14).
+      # with the stored weather (NaN where missing) - weather never stops it (engineering log §14).
       - name: Refresh actuals + weather (incremental ingest)
         id: refresh
         run: python -m src.data.ingest

@@ -4,7 +4,7 @@ Revision ID: 0003
 Revises: 0002
 Create Date: 2026-11-03
 
-Up to 0002, three histories could be overwritten (README §16.9):
+Up to 0002, three histories could be overwritten (docs/engineering-log.md §9):
 
 * ``load_forecast_model`` was keyed ``(timestamp_utc, model_version)``, so a re-issue replaced
   the earlier issue of the same hours;

@@ -1,4 +1,4 @@
-"""Promotion policy around champion / challenger (README §9, §16.12).
+"""Promotion policy around champion / challenger (docs/engineering-log.md §12).
 
 Cooldown. After a challenger is rejected - a real ``kept``, by the margin or by the CV gate
 (``src.monitoring.retrain``) - the monitor trains no new challenger for ``days`` UTC
@@ -7,7 +7,7 @@ the comparison waits. A pass the cooldown holds records a ``retrain`` event with
 ``cooldown``.
 
 Why. A trigger that keeps firing (a hard week, persistent drift) used to retrain every day:
-five ``kept`` retrains between 5 and 11 October 2026 (README §16.3). Each retry compared an
+five ``kept`` retrains between 5 and 11 October 2026 (engineering log §3). Each retry compared an
 almost identical candidate with the same champion on a holdout that had moved by one day
 out of 14 - not new evidence, another draw of the same noise. With enough draws, one passes
 the 3 % margin by luck: multiple testing. The cooldown bounds the looks to about one a week,
@@ -72,7 +72,7 @@ out-of-sample evidence is its live record, so that is what is checked:
 
 ``days`` complete days are one block of weakly dependent days: there is no interval to give
 and no significance test to claim. The margin is a practical threshold for "clearly worse",
-sized with ``src.monitoring.margin_replay`` (README §16.12).
+sized with ``src.monitoring.margin_replay`` (docs/engineering-log.md §12).
 
 The replay. The previous champion issued no forecast after it was demoted, so both
 champions' forecasts are rebuilt per issue of the new champion, from what that issue read:
@@ -108,7 +108,7 @@ Parity is kept as information, not a gate: how many hours the new champion's rep
 reproduces its stored forecast within ``PARITY_TOLERANCE_MW``, the largest difference, and
 the new champion's live MAE next to its replayed MAE on the same hours, so the effect of the
 revisions is visible. An exact replay needs each issue's load inputs stored with the issue,
-like its weather (a migration; README §16.12).
+like its weather (a migration; docs/engineering-log.md §12).
 
 Report only (reads the database, writes nothing; any two exported versions of one horizon)::
 

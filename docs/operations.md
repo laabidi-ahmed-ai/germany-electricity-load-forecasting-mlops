@@ -1,7 +1,7 @@
 # Operations runbook
 
 How the system is kept running day to day. Why it is set up this way, and the incident
-history, are in README §16; the one-time cloud setup is in `docs/cloud-setup.md`.
+history, are in the [engineering log](engineering-log.md); the one-time cloud setup is in `docs/cloud-setup.md`.
 
 ## Daily timeline (UTC)
 
@@ -11,7 +11,7 @@ history, are in README §16; the one-time cloud setup is in `docs/cloud-setup.md
 | 05:40 | external scheduler (backup: GitHub cron at 05:40) | `forecast` (ingests first, then forecasts the champion's horizon: currently D+1, tomorrow 00:00–24:00 Berlin) |
 | when `forecast` finishes | `workflow_run` chain (backup: GitHub cron at 08:30) | `monitor-retrain` |
 
-GitHub's own cron ran these jobs 4–8 hours late every day (README §16.1), so it is only a
+GitHub's own cron ran these jobs 4–8 hours late every day (engineering log §1), so it is only a
 backup. Late backups are harmless: `forecast` and `monitor-retrain` pass `--once-per-day`
 on automatic runs and exit without doing anything once today's forecast / monitoring
 pass exists, and `ingest` is incremental.
@@ -19,7 +19,7 @@ pass exists, and `ingest` is incremental.
 **The forecast's deadline.** A D+1 forecast counts only if it is issued by 12:00 Berlin on
 the day before its target day, when the day-ahead auction closes: 11:00 UTC in winter,
 10:00 UTC in summer. The 05:40 run has about 5 hours of margin (`forecast.deadline_margin_hours`).
-A later issue is stored and shown, but never scored (README §16.9).
+A later issue is stored and shown, but never scored (engineering log §9).
 
 ## Setting up the external scheduler (once)
 
@@ -82,7 +82,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
   - a database write error.
 - **`ingest` is red with `archive N h old, above the 24 h limit`.** The archive fetch has been failing for about a day or more (or nothing is stored yet). This is a real outage, and Datadog shows it too: `germany_load.weather.archive_age_hours` rises by 1 per hour (optional monitor 8, `docs/observability.md`). The forecast is not blocked: it uses the stored weather forecast for the target day. Check https://open-meteo.com for an announcement and the job log for the HTTP status. When the archive answers again, the next run catches up from the last stored hour: no backfill is needed, however long the outage was.
 - **`weather_forecast` shows `warning` in the ingestion summary.** Both Open-Meteo forecast hosts failed (HTTP 429 on both on 22 Nov 2026 in ingest #1209, a timeout, …), but the stored forecast still reaches the end of tomorrow (Berlin), the same hour the forecast validation requires. The log line reads `weather_forecast: fetch failed, but the stored forecast covers N h, reaching the end of tomorrow … - warning only`. The job stays green and the next run fetches the forecast again. The rule is the same as for the archive: only fetch failures count, and a failed validation, an answer of an unexpected shape or a database write error stays red. **What a green step guarantees:** the stored forecast reaches the end of tomorrow (Berlin), which is what the next D+1 forecast needs. A successful fetch stores up to 23:00 UTC two days ahead, so the stored forecast normally reaches 47 to 71 h ahead (`germany_load.weather.forecast_cover_hours`), and the step stays a warning for roughly one to two days of failed fetches, depending on the time of day of the last good one.
-- **`ingest` is red with `stored forecast ends …, before the end of tomorrow …`** (or `no forecast stored, …`). The forecast fetch has kept failing until the stored forecast no longer reaches the end of tomorrow, usually at Berlin midnight, when "tomorrow" moves a day ahead. Datadog shows it coming: `germany_load.weather.forecast_cover_hours` falls by 1 per hour (optional monitor 9, `docs/observability.md`). The next forecast is not blocked yet: it fetches missing target-day weather itself and goes on with NaN where none can be had (README §16.14). Check https://open-meteo.com and the job log for the HTTP status of both hosts. The next successful run stores three days again; no backfill is needed.
+- **`ingest` is red with `stored forecast ends …, before the end of tomorrow …`** (or `no forecast stored, …`). The forecast fetch has kept failing until the stored forecast no longer reaches the end of tomorrow, usually at Berlin midnight, when "tomorrow" moves a day ahead. Datadog shows it coming: `germany_load.weather.forecast_cover_hours` falls by 1 per hour (optional monitor 9, `docs/observability.md`). The next forecast is not blocked yet: it fetches missing target-day weather itself and goes on with NaN where none can be had (engineering log §14). Check https://open-meteo.com and the job log for the HTTP status of both hosts. The next successful run stores three days again; no backfill is needed.
 - **The daily gap scan** (`ingest`'s run that starts in the 02:00 UTC hour, `--gap-scan daily`). It looks at the whole stored history of actual load, the official forecast and the weather archive for holes older than the overlap window (48 h for load, 7 days for weather), which normal runs never re-read. Then it re-fetches them. An hour that only has a weather-*forecast* row counts as an archive hole. The scan never turns the job red. Its lines in the summary are `smard_gaps`, `smard_forecast_gaps` and `weather_archive_gaps`, e.g. `1 holes, 3 h older than the overlap; re-fetched 1 of 1 window(s), 4 rows`.
   - **Limits.** At most 10 re-fetch windows (each at most 6 days) per table and scan, newest first, so permanent old holes cannot crowd out newer ones. No new re-fetch starts after 2 minutes, and each request gets two short tries (5 s connect, 10 s read). Whatever is left is logged (`… left for the next scan`) and handled by the next day's scan. The worst case, about 3.7 minutes, is included in the timing test that keeps the job under half its 30-minute timeout. Any error inside the scan (a query timeout, a failed re-fetch) is a `warning` line in the summary, never a red job. A weather re-fetch only warns about missing values, so hours Open-Meteo never fills cannot reject the fillable ones in the same window.
   - **Skipped or run twice.** The scan runs in any run that *starts* in the 02:00 UTC hour. If no run starts then (a missed trigger, or a run queued past 03:00), that day has no scan, and the next day's scan finds the same holes. If the external trigger and the backup cron both start a run in that hour, both scan. The second finds nothing new or retries the same provider holes. Both cases are fine: re-fetches are idempotent upserts, and each scan is bounded by the limits above.
@@ -99,7 +99,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
   before. Its decision is `promoted (dry-run)` or `kept (dry-run)`; a dry-run rejection never
   starts the cooldown.
 - **A fired trigger shows `cooldown`.** A challenger was rejected less than 7 UTC days ago,
-  or a new champion was rolled back, and the same champion still serves (README §16.12). So
+  or a new champion was rolled back, and the same champion still serves (engineering log §12). So
   this pass scored the champion and recorded the triggers but trained nothing. The event's
   reason names the rejection or the rollback, and the first day a new challenger may be
   trained. Nothing to do: the next pass after that day trains one if a trigger still fires.
@@ -123,7 +123,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
   then on the daily jobs, monitoring and retraining follow the champion's horizon. Roll
   back with the command below.
 - **Evaluate a model-code change against production** (anything that changes how the model
-  is trained; README §16.7 is the worked example):
+  is trained; engineering log §7 is the worked example):
   1. Commit the change on a branch and push the branch (not `main`: the daily
      monitor-retrain would start training challengers with it).
   2. Actions → *bootstrap* → *Run workflow*, evaluate-only: tick **skip_backfill**, the
@@ -145,7 +145,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
      data. Other fetch errors are not outages (*Run the fair backtest*, below).
   4. Merge only if B holds. Then promote: *bootstrap* from `main` with **skip_backfill** and
      **promote** ticked (the promoting run skips the backtest).
-  5. Record the numbers in README §16, including the backtest: it is only in the Actions log,
+  5. Record the numbers in the engineering log, including the backtest: it is only in the Actions log,
      and those logs expire.
 
   **While evaluation runs exist, don't run `python -m src.models.registry --promote-latest`
@@ -198,7 +198,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
 
 ## Promotion policy: the post-promotion check and rollback
 
-Why each rule exists: README §16.12. This section is what you see and what you do.
+Why each rule exists: engineering log §12. This section is what you see and what you do.
 
 **What happens after an automatic promotion.** Every daily pass prints one block:
 
@@ -212,7 +212,7 @@ Post-promotion check: PENDING - 3 of 7 complete target days scored
 
 The verdict compares the two replays. The parity line is for information: hours where v6's
 replay differs from what v6 actually served read a load lag that SMARD revised after the
-issue (`load_actual` keeps only the latest value, README §16.12). Many such hours are normal.
+issue (`load_actual` keeps only the latest value, engineering log §12). Many such hours are normal.
 
 - **`PENDING`** until the new champion has 7 complete Berlin target days of scored forecasts,
   about 9 days after the promotion. A day counts only when at least 90 % of its hours were
@@ -297,7 +297,7 @@ Remove-Item Env:DATABASE_URL
 target days (default 7), `--margin` the margin the last line judges by. Only the last five
 exported versions can be loaded.
 
-**Re-run the margin replay** (README §16.12; reads the database, trains about 28 models,
+**Re-run the margin replay** (engineering log §12; reads the database, trains about 28 models,
 roughly 25 minutes on a laptop):
 
 ```powershell
@@ -334,7 +334,7 @@ fabricated promotion event **on the branch** to open a check of v3 against v2 (b
 `d_plus_1`). It is dated just before the first issue that has stored weather, because
 earlier issues (before revision `0003`) cannot be replayed. The check starts at the
 champion's `promoted_at` in `model_artifacts`, not at the event (the real promotion time,
-README §16.12), so step 5 also moves v3's `promoted_at` to the event's time, on the branch
+engineering log §12), so step 5 also moves v3's `promoted_at` to the event's time, on the branch
 only.
 
 1. Neon → *Branches* → *Create branch* `rehearse-rollback` from `production` (current data), after
@@ -379,7 +379,7 @@ only.
    - `replay parity (information, not a gate): N of M hours reproduce v3's stored forecast
      within 1 MW`. N well below M is expected: SMARD revises the load lags after the issue,
      and `load_actual` keeps only the latest value. The first rehearsal found 103 of 168,
-     largest difference 2,278 MW, mostly 06–14 UTC (README §16.12). A large gap between v3's
+     largest difference 2,278 MW, mostly 06–14 UTC (engineering log §12). A large gap between v3's
      live and replayed MAE shows how much the revisions moved the inputs. It does not change
      the verdict.
 
@@ -481,13 +481,13 @@ Notes:
 
 ## Run the fair backtest (D+1)
 
-The one-year backtest behind README §15:
+The one-year backtest in [results.md](results.md):
 - the model is trained once, on data up to a year before the latest actual;
 - each D+1 issue of the following year is replayed with the weather forecast that existed at
   05:40 UTC on the day before (Open-Meteo Previous Runs);
 - the same model is also scored with measured weather, on the same hours.
 
-Why and how: README §16.11. It only reads the database: nothing is registered, forecast or
+Why and how: engineering log §11. It only reads the database: nothing is registered, forecast or
 written.
 
 **The production number.** Push the branch with the code to evaluate, then Actions →
@@ -515,14 +515,14 @@ Check:
   official forecast. `too few blocks for a reliable interval` means fewer than 10 weeks were
   scored, and there is no verdict.
 
-Record the numbers in README §15 and §16.11 with the run's URL: they are only in the Actions
+Record the numbers in `results.md` and in the engineering log, §11, with the run's URL: they are only in the Actions
 log, and those logs expire.
 
 **The backtest step is red with "Previous Runs weather fetch failed".** The measured-weather
 line above the error was already scored. What follows the colon says which case it is:
 - **`giving up on … after 4 attempts`** (HTTP 5xx, 408/429, timeouts, connection errors,
-  bodies that are not JSON): Open-Meteo is down, as with the 503s of 2 Nov 2026 (README
-  §16.2). The model code is not at fault. Re-run the bootstrap later.
+  bodies that are not JSON): Open-Meteo is down, as with the 503s of 2 Nov 2026 (engineering log
+  §2). The model code is not at fault. Re-run the bootstrap later.
 - **`… returned HTTP 400`** (or another final 4xx), or a bare field name such as `'hourly'`
   (a missing field): this is not an outage. Either the window starts before the archive
   (best_match is kept from January 2024), or the API changed. Re-running will not help: check
@@ -631,7 +631,7 @@ names the command to run, before writing anything. `build_features`, `train`, `p
 
 ## Convert the leftover hypertables (0002)
 
-Revision `0002` turns production's four hypertables into plain tables (README §16.8). On
+Revision `0002` turns production's four hypertables into plain tables (engineering log §8). On
 Postgres with TimescaleDB, in one transaction, it:
 
 1. locks the tables that are still hypertables against writes (reads still work);
@@ -712,7 +712,7 @@ ORDER BY 1, 2;
 6. **If step 3 fails with `out of shared memory`**, nothing has changed. Run
    `.venv\Scripts\alembic -x per_table=true upgrade head` and continue from the same point.
    Production then uses the same flag.
-7. Record the numbers in README §16.8: the two settings, the locks held, the duration and
+7. Record the numbers in the engineering log, §8: the two settings, the locks held, the duration and
    the row counts. Then delete the `rehearse-0002` branch.
 
 ### Production
@@ -766,7 +766,7 @@ ORDER BY 1, 2;
 
 ## Keep every issued forecast (0003)
 
-Revision `0003` changes how forecasts are stored (README §16.9). In one transaction, it:
+Revision `0003` changes how forecasts are stored (engineering log §9). In one transaction, it:
 
 1. checks that every stored forecast's model version has its export in `model_artifacts`
    (the guard). If one has not, it stops before changing anything and names the versions;
@@ -903,7 +903,7 @@ was pruned, so its horizon is unknown.
    Remove-Item Env:DATABASE_URL
    ```
 
-9. Record the numbers in README §16.9, then delete the `rehearse-0003` branch.
+9. Record the numbers in the engineering log, §9, then delete the `rehearse-0003` branch.
 
 ### Production
 

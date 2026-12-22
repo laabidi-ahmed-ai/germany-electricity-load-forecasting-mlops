@@ -251,7 +251,7 @@ def test_ingest_workflow_installs_only_the_lean_requirements() -> None:
 
 
 def test_only_the_hourly_ingest_runs_the_gap_scan() -> None:
-    """The forecast and monitor refreshes must not spend the scan's budget (README §16.14)."""
+    """The forecast and monitor refreshes must not spend the scan's budget (engineering log §14)."""
     assert "--gap-scan daily" in run_lines(load("ingest.yml"))
     for name in ("forecast.yml", "monitor_retrain.yml", "bootstrap.yml"):
         assert "--gap-scan" not in run_lines(load(name)), name

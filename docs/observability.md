@@ -2,7 +2,7 @@
 
 GitHub e-mails you when a job **crashes**. It says nothing when a job **does not run**,
 runs hours late, writes nothing, or keeps running while the model gets worse — and those
-were the problems this system actually had (README §16). So each job sends a handful of
+were the problems this system actually had ([engineering log](engineering-log.md)). So each job sends a handful of
 metrics to Datadog when it ends, and Datadog monitors alert on them.
 
 There is no Datadog agent: GitHub runners are temporary machines, so `src/observability.py`
@@ -35,9 +35,9 @@ and `runner:github` (or `runner:local` from a laptop — filter on `runner:githu
 | `drift.unavailable` | monitor | 1 if the drift check could not run (it never fails the job, so this is the only signal) |
 | `trigger.fired` (tag `trigger:error|official|drift`) | monitor | 1 if that retrain trigger fired |
 | `retrain.ran`, `retrain.promoted` | monitor | champion/challenger ran (0 when the cooldown held the pass) / a challenger was promoted |
-| `retrain.cv_gate_failed` | monitor | 1 if the challenger passed the holdout margin but its CV did not beat every baseline (README §16.12); 0 on every other pass |
+| `retrain.cv_gate_failed` | monitor | 1 if the challenger passed the holdout margin but its CV did not beat every baseline (engineering log §12); 0 on every other pass |
 | `retrain.cooldown` | monitor | 1 if a trigger fired but the 7-day cooldown after a rejected challenger held the pass (nothing trained); 0 on every other pass |
-| `retrain.rolled_back` | monitor | 1 on the pass in which the post-promotion check rolled a new champion back (README §16.12); 0 on every other pass |
+| `retrain.rolled_back` | monitor | 1 on the pass in which the post-promotion check rolled a new champion back (engineering log §12); 0 on every other pass |
 | `post_promotion.pending` | monitor | 1 while a new champion waits for its 7 scored target days (no new challenger is trained meanwhile); 0 otherwise |
 | `post_promotion.improvement_pct` (tag `previous_version`) | monitor | the new champion's MAE against the previous one's, both replayed from the same inputs on the new champion's scored hours (+ = lower); only while a comparison exists |
 | `monitor.skipped` | monitor | a backup run found today's pass already recorded |
@@ -108,21 +108,21 @@ Why these nine:
 6. **Drift check unavailable** — the drift check is allowed to fail without failing the
    monitor job (so accuracy is still scored), which also means a broken drift check stays
    green on GitHub. This happened once: a new pandas major broke Evidently's import
-   (README §16.2).
+   (engineering log §2).
 7. **Champion rolled back** — the post-promotion check found a new champion clearly worse
-   than the one it replaced on its first live days and promoted the old one back (README
-   §16.12). The loop has already acted; this tells a human, who decides whether the
+   than the one it replaced on its first live days and promoted the old one back (engineering log
+   §12). The loop has already acted; this tells a human, who decides whether the
    rollback stands (`docs/operations.md`, *A champion was rolled back*). The gauge is 1
    only on the pass that rolled back and 0 on every other pass, so with *no data* off and
    a one-day window the monitor returns to OK by itself a day later.
 8. **Weather archive is behind** (optional) — a failed archive fetch is only a warning
-   while the stored archive is at most 24 h old (README §16.14), so single provider errors
+   while the stored archive is at most 24 h old (engineering log §14), so single provider errors
    (a 500, a 429 from the shared GitHub runner IPs) no longer turn `ingest` red. Above 24 h
    the step fails again and monitor 5 fires anyway; this monitor names the cause, and its
    warning at 12 h comes earlier. Normal values are −23 to +1 h.
 9. **Weather forecast running out** (optional) — a failed weather-forecast fetch is only a
    warning while the stored forecast still reaches the end of tomorrow (Berlin), the hour
-   the forecast validation requires (README §16.14). So a green `weather_forecast` step
+   the forecast validation requires (engineering log §14). So a green `weather_forecast` step
    still means the next D+1 forecast has its weather, but a provider that keeps refusing
    shows only as warnings until that runs out. Normal values are just over 47 to 71 h:
    each successful fetch stores up to 23:00 UTC two days ahead. The end of tomorrow is at

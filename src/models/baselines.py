@@ -1,4 +1,4 @@
-"""Seasonal-naive baselines: the bar every real model must clear (README §8).
+"""Seasonal-naive baselines: the bar every real model must clear (docs/design.md §5).
 
 * ``seasonal_naive_24``  : load[t] = load[t-24]   (same hour yesterday)
 * ``seasonal_naive_48``  : load[t] = load[t-48]   (same hour two days ago)
