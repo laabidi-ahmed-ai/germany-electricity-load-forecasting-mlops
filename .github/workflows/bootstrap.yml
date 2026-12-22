@@ -64,7 +64,9 @@ jobs:
 
       - name: Backfill history (SMARD load + official forecast, Open-Meteo weather)
         if: ${{ !inputs.skip_backfill }}
-        run: python -m src.data.ingest --backfill --start "${{ inputs.start }}"
+        env:
+          START: ${{ inputs.start }}
+        run: python -m src.data.ingest --backfill --start "$START"
 
       - name: Build feature frame
         if: ${{ !inputs.skip_training }}
@@ -72,16 +74,20 @@ jobs:
 
       - name: Train + expanding-window CV (baselines vs LightGBM) -> MLflow
         if: ${{ !inputs.skip_training }}
-        run: python -m src.models.train --horizon "${{ inputs.horizon }}"
+        env:
+          HORIZON: ${{ inputs.horizon }}
+        run: python -m src.models.train --horizon "$HORIZON"
 
       # d_plus_1: the fair backtest. The measured-weather row is printed before the archived
       # forecasts are fetched, so an Open-Meteo outage still leaves it in the log (step red).
       - name: Out-of-sample backtest vs the official forecast (last 365 days)
         if: ${{ !inputs.skip_training && !inputs.promote }}
+        env:
+          HORIZON: ${{ inputs.horizon }}
         run: |
           FLAGS=""
-          if [ "${{ inputs.horizon }}" = "d_plus_1" ]; then FLAGS="--fair-weather"; fi
-          python -m src.monitoring.performance --backtest-days 365 --horizon "${{ inputs.horizon }}" $FLAGS
+          if [ "$HORIZON" = "d_plus_1" ]; then FLAGS="--fair-weather"; fi
+          python -m src.monitoring.performance --backtest-days 365 --horizon "$HORIZON" $FLAGS
 
       - name: Register + promote champion (exported to the database)
         if: ${{ !inputs.skip_training && inputs.promote }}
