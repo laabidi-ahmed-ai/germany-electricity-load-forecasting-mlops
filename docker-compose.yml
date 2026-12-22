@@ -1,5 +1,5 @@
 # ---------------------------------------------------------------------------
-# Local stack (README §13): Postgres + forecast API + Streamlit dashboard.
+# Local stack: Postgres + forecast API + Streamlit dashboard.
 #
 #   docker compose up --build
 #   -> API      http://localhost:8000/docs

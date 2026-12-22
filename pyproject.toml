@@ -18,13 +18,13 @@ classifiers = [
     "Topic :: Scientific/Engineering",
 ]
 
-# Core runtime stack — see README §10 "Tech stack".
+# Core runtime stack — see "Tech stack" in README.md.
 dependencies = [
     # Data pull
     "requests>=2.31",
     # Data handling
     # <3: Evidently (drift) cannot import under pandas 3 yet; jobs install fresh on every
-    # run, so an unbounded floor let a new major break the drift check (README §16.2).
+    # run, so an unbounded floor let a new major break the drift check (docs/engineering-log.md §2).
     "pandas>=2.1,<3",
     # <2.5: pandas 2.x predates NumPy 2.5 and triggers its new timedelta deprecation
     # (NumPy 2.5 needs Python >= 3.12, so it broke CI's 3.12 job only). Lift with pandas 3.

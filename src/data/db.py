@@ -11,7 +11,7 @@
   (``load_forecast_model`` is keyed by ``issued_at`` too), with the per-city weather it
   used (``load_forecast_model_weather``), and every value the official forecast has had
   (``load_forecast_official_revision``).
-* Postgres is the production store (README §10); SQLite is the zero-config local
+* Postgres is the production store (docs/design.md §3); SQLite is the zero-config local
   fallback that the default ``DATABASE_URL`` points at.
 * The schema is versioned with Alembic (``src/data/migrations``). ``init_db`` creates it
   on an empty database and otherwise only checks its version: jobs never migrate.

@@ -1,4 +1,4 @@
-"""Typed application configuration (README §12).
+"""Typed application configuration (docs/design.md §7).
 
 All secrets and environment-specific values are read from environment variables
 or a local ``.env`` file via ``pydantic-settings``. Nothing is hardcoded here.

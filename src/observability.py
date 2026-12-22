@@ -1,4 +1,4 @@
-"""Job metrics pushed to Datadog over HTTP (optional; README §16.4, docs/observability.md).
+"""Job metrics pushed to Datadog over HTTP (optional; docs/observability.md).
 
 GitHub runners are ephemeral, so there is no Datadog agent: each job buffers a few gauges
 while it runs and POSTs them once when it ends (``/api/v2/series``). Monitors in Datadog

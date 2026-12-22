@@ -1,4 +1,4 @@
-"""Retraining trigger + champion / challenger promotion (README §9).
+"""Retraining trigger + champion / challenger promotion (docs/design.md §6).
 
 Any one of three triggers fires a retrain: the champion's rolling 7-day MAPE on its
 live forecasts exceeds its horizon's limit (``MAPE_THRESHOLD_BY_HORIZON``: about 1.4x the
