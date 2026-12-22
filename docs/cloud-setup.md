@@ -1,7 +1,7 @@
 # Cloud setup — running the loop with your PC off
 
 Everything runs on **GitHub Actions** (scheduler + compute) against one **free cloud
-Postgres**. Total cost: €0/month. README §14 describes the idea; this page is the
+Postgres**. Total cost: €0/month. [design.md](design.md) describes the idea; this page is the
 operator's runbook.
 
 ## How persistence works (the one design decision that matters)
@@ -114,7 +114,7 @@ Roughly 100–150 MB after a year, comfortably inside the tier.
 
 - GitHub disables scheduled workflows after 60 days without a push. Any commit re-arms them.
 - GitHub's cron is best-effort: here it ran the daily jobs 4–8 hours late and the hourly
-  ingest only ~4–5 times a day (README §16.1). That is why an external scheduler starts
+  ingest only ~4–5 times a day ([engineering log §1](engineering-log.md)). That is why an external scheduler starts
   them, and why the automatic forecast / monitoring runs are guarded to once per UTC day.
   The ingest jobs are idempotent and incremental (each re-reads an overlap window: 48 h of
   load, 7 days of archived weather), so a re-run does not duplicate rows and a late or
