@@ -26,7 +26,7 @@ A later issue is stored and shown, but never scored (engineering log §9).
 Any service that can send a scheduled HTTP POST works; these steps use
 [cron-job.org](https://cron-job.org) (free).
 
-1. **Create a token that can only start this repository's workflows.**
+1. **Create a token for this repository's Actions only.**
    GitHub → *Settings → Developer settings → Personal access tokens → Fine-grained tokens →
    Generate new token*:
    - *Repository access*: **Only select repositories** → this repository.
@@ -34,12 +34,16 @@ Any service that can send a scheduled HTTP POST works; these steps use
      *Metadata: read* is added automatically).
    - *Expiration*: e.g. one year, with a calendar reminder to renew it.
 
-   The token can start, re-run and cancel this repository's workflows. It cannot read
-   secrets or change code, but a leaked token can still dispatch any workflow - including
-   `bootstrap`, which retrains and promotes a new champion - and disable workflows, which
-   also stops the GitHub cron backups. If it leaks, revoke it immediately in the same
-   settings page, then check the Actions tab: the cron backups keep the system running
-   only if no workflow was disabled.
+   The token can start this repository's workflows and choose their inputs. It can also
+   re-run, cancel and delete runs, and disable workflows. It cannot change code or read
+   secrets, and the jobs treat every input as plain text. But a leaked token can still
+   start any workflow - including `bootstrap`, which retrains and promotes a new
+   champion - and disable workflows, which also stops the GitHub cron backups. If it
+   leaks, revoke it immediately in the same settings page, then check the Actions tab: the
+   cron backups keep the system running only if no workflow was disabled.
+
+   Delete merged branches, because a workflow can be started on any branch and then runs
+   that branch's files.
 
 2. **Create two cron jobs on cron-job.org** (*Create cronjob*, time zone **UTC**):
 
