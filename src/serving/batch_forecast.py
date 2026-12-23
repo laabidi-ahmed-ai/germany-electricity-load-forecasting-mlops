@@ -4,9 +4,10 @@ Meant to run every morning after the incremental ingestion (``forecast.yml``, st
 by an external scheduler with GitHub's cron as a backup). Every run is a new issue: its
 rows are added, never overwrite an earlier issue, and are scored only if issued by the
 horizon's deadline (for D+1, 12:00 Berlin the day before; a later run is logged as late).
-``--once-per-day`` makes a late backup run a no-op when today's forecast was already
-issued. The monitoring jobs compare this table against the actuals and the official
-day-ahead forecast.
+``--once-per-day`` makes a run a no-op when today's forecast was already issued, so the
+scheduled retries and a late backup are harmless; a day starts at 05:00 UTC
+(``db.DAY_START_UTC``). The monitoring jobs compare this table against the actuals and the
+official day-ahead forecast.
 
 CLI (``make forecast``)::
 

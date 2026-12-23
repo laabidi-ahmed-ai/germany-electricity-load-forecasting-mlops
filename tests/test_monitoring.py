@@ -1101,7 +1101,7 @@ def test_cli_check_only_and_force_dry_run(engine, cfg, monkeypatch, capsys) -> N
         events.iloc[0]["kind"] == "retrain" and events.iloc[0]["decision"] == "promoted (dry-run)"
     )
 
-    # An automatic (backup / chained) run on the same UTC day records nothing new.
+    # An automatic (backup / chained) run on the same day records nothing new.
     assert retrain.main(["--once-per-day", "--no-mlflow", "--database-url", url]) == 0
     assert "already ran today" in capsys.readouterr().out
     assert len(db.read_monitoring_events(engine)) == len(events)

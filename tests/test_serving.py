@@ -576,6 +576,36 @@ def test_batch_once_per_day_skips_when_today_is_already_issued(
     assert db.latest_issued_at(seeded) > first
 
 
+def test_a_retry_makes_the_forecast_after_a_failed_run(seeded, monkeypatch, capsys) -> None:
+    """3 Dec 2026: SMARD's load was late, so the 05:40 run failed and the day was lost."""
+    served, _, _ = build_serving_features(seeded, as_of=LAST_ACTUAL - pd.Timedelta(days=5))
+    features = select_features(served.columns, D_PLUS_1)
+    model = fake_loaded_model(features, version="7", horizon=D_PLUS_1)
+    now = pd.Timestamp.now(tz="UTC").floor("h")  # D+1 targets tomorrow, seen from the real clock
+    monkeypatch.setattr(batch_forecast, "load_champion", lambda engine: model)
+    monkeypatch.setattr(batch_forecast, "WeatherClient", lambda: FakeWeatherClient(now))
+    scheduled_run = ["--database-url", str(seeded.url), "--once-per-day"]
+
+    ts = pd.date_range(end=now, periods=24 * 12, freq="h")
+    load = pd.DataFrame({"timestamp_utc": ts, TARGET: load_curve(len(ts)), "source": "smard"})
+    late = ts > now - pd.Timedelta(hours=60)
+    db.upsert_dataframe(seeded, db.LoadActual, load[~late])
+    with pytest.raises(NoDataError, match="beyond the 48h cutoff of d_plus_1"):
+        batch_forecast.main(scheduled_run)
+    assert db.count_rows(seeded, db.LoadForecastModel) == 0
+
+    db.upsert_dataframe(seeded, db.LoadActual, load[late])  # the missing load arrives
+    assert batch_forecast.main(scheduled_run) == 0
+    issued = db.latest_issued_at(seeded)
+    assert issued is not None
+    assert db.count_rows(seeded, db.LoadForecastModel) in (23, 24, 25)  # one whole Berlin day
+
+    capsys.readouterr()
+    assert batch_forecast.main(scheduled_run) == 0
+    assert "already issued" in capsys.readouterr().out
+    assert db.latest_issued_at(seeded) == issued
+
+
 # --- API ---
 NOW = LAST_ACTUAL + pd.Timedelta(hours=2)  # the API's wall clock in these tests
 SHA7 = "7" * 64

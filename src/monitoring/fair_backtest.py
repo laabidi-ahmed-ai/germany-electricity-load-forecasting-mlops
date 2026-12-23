@@ -17,8 +17,9 @@ of hours, three ways:
   week before the run: the archive lags (ingest re-reads 7 days of it), so those hours still
   hold short-lead forecasts.
 
-The issue. The live D+1 job is triggered at 05:40 UTC on the day before the Berlin target day
-(``ISSUE_TIME_UTC``; real issues land a minute or two later, so this is the stricter bound).
+The issue. The live D+1 job is first triggered at 05:40 UTC on the day before the Berlin target
+day (``ISSUE_TIME_UTC``; real issues land a minute or two later, or two or four hours later when
+a retry makes them, so this is the stricter bound).
 All 23, 24 or 25 hours of a target day share that issue.
 
 The archived forecasts. Open-Meteo's Previous Runs API (``WeatherClient.fetch_previous_runs``)

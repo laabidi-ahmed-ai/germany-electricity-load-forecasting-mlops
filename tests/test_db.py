@@ -110,9 +110,25 @@ def test_last_run_helpers_and_happened_today(engine) -> None:
     )
     assert db.latest_event_at(engine) == issued
 
-    assert db.happened_today(issued, now="2026-10-15T23:59Z")
-    assert not db.happened_today(issued, now="2026-10-16T00:00Z")  # UTC days, not Berlin
+    assert db.happened_today(issued, now="2026-10-16T04:59Z")
+    assert not db.happened_today(issued, now="2026-10-16T05:00Z")
     assert not db.happened_today(None)
+
+
+@pytest.mark.parametrize(
+    ("earlier", "now", "same_day"),
+    [
+        # 2 Dec 2026: GitHub's backup of 1 Dec started at 00:13 UTC, before the 05:40 run
+        ("2026-12-01T05:42Z", "2026-12-02T00:14Z", True),  # the late backup does nothing
+        ("2026-12-02T00:15Z", "2026-12-02T05:41Z", False),  # its forecast is not the new day's
+        ("2026-12-01T05:42Z", "2026-12-01T07:41Z", True),  # nothing to retry after a good run
+        # the last and the first minute of a day
+        ("2026-12-01T05:00Z", "2026-12-02T04:59Z", True),
+        ("2026-12-02T04:59Z", "2026-12-02T05:00Z", False),
+    ],
+)
+def test_a_day_starts_at_05_utc_not_at_midnight(earlier: str, now: str, same_day: bool) -> None:
+    assert db.happened_today(pd.Timestamp(earlier), now=pd.Timestamp(now)) == same_day
 
 
 def test_latest_monitoring_event_matches_kind_and_decision(engine) -> None:

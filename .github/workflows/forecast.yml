@@ -1,10 +1,13 @@
 # Daily day-ahead forecast: champion model (from the DB export) -> load_forecast_model.
 # Refreshes actuals itself, so it never forecasts on stale data (docs/design.md §2).
 #
-# Started on time at 05:40 UTC by an external scheduler calling workflow_dispatch
-# (docs/operations.md): GitHub's own cron ran this job 5-8 h late every day. The cron
-# below stays as a backup; --once-per-day turns it into a no-op once today's forecast
-# exists. monitor-retrain starts when this workflow completes.
+# Started at 05:40, 07:40 and 09:40 UTC by an external scheduler calling workflow_dispatch
+# (docs/operations.md). The 05:40 run normally makes the forecast. The other two are retries:
+# if it failed, for example because SMARD's load was late, they try again before the forecast's
+# deadline, 12:00 Berlin (11:00 UTC in winter, 10:00 UTC in summer). GitHub's own cron ran
+# this job 5-8 h late every day, so the cron below is only a backup. --once-per-day turns
+# every run into a no-op once today's forecast exists. monitor-retrain starts when this
+# workflow completes.
 name: forecast
 
 on:

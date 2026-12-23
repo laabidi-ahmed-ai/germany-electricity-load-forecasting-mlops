@@ -12,7 +12,8 @@
 #
 # Chained: starts when the forecast workflow completes (whatever its result - scoring
 # and drift matter most when the forecast failed). The cron is a backup; automatic runs
-# pass --once-per-day, so at most one monitoring pass is recorded per UTC day.
+# pass --once-per-day, so at most one monitoring pass is recorded per day. That day starts
+# at 05:00 UTC: a backup run that comes after midnight still counts for the day before.
 #
 # A failed refresh (e.g. an Open-Meteo stall) does not skip the pass: it runs on the data
 # already stored (the hourly ingest keeps it current) and the job still ends red.
