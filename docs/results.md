@@ -27,7 +27,7 @@ As of 21 December 2026. The [dashboard](https://germany-electricity-load-forecas
 | Whole record of the current model (v3), from 4 Nov | 1,077 | 2.73 % | 3.73 % | 26.8 % lower (MAPE) |
 
 - **It does not win every day.** Since 4 November the model had the lower error on 27 of the 45 days with at least 20 scored hours. On those days it was ahead by 2.4 percentage points on average; on the other 18 it was behind by 1.1.
-- **Not every forecast was on time.** In the last 30 days, 90 % of the hours had a forecast issued by the deadline. None was issued on time for 25 and 26 November (a SMARD outage, [engineering log §2](engineering-log.md#2-incident-log)) and for 4 December.
+- **Not every forecast was on time.** In the last 30 days, 90 % of the hours had a forecast issued by the deadline. None was issued on time for 25 and 26 November (a SMARD outage) and for 4 December (SMARD's load came late that morning): [engineering log §2](engineering-log.md#2-incident-log).
 - **No later information.** Each forecast used the load SMARD had published by then, and these hours are scored on the values SMARD published first (limit 4 below).
 - **Where the rows come from.** The first two are on the dashboard. The third averages the dashboard's daily values, weighted by scored hours; those are in %, so there is no MW figure.
 

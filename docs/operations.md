@@ -8,18 +8,36 @@ history, are in the [engineering log](engineering-log.md); the one-time cloud se
 | When | What starts it | Job |
 |---|---|---|
 | every hour, :20 | external scheduler (backup: GitHub cron at :15) | `ingest` |
-| 05:40 | external scheduler (backup: GitHub cron at 05:40) | `forecast` (ingests first, then forecasts the champion's horizon: currently D+1, tomorrow 00:00–24:00 Berlin) |
-| when `forecast` finishes | `workflow_run` chain (backup: GitHub cron at 08:30) | `monitor-retrain` |
+| 05:40, 07:40, 09:40 | external scheduler (backup: GitHub cron at 05:40) | `forecast` (ingests first, then forecasts the champion's horizon: currently D+1, tomorrow 00:00–24:00 Berlin). The 07:40 and 09:40 runs are retries |
+| when `forecast` finishes | `workflow_run` chain (backup: GitHub cron at 08:30) | `monitor-retrain` (one pass a day) |
 
 GitHub's own cron ran these jobs 4–8 hours late every day (engineering log §1), so it is only a
-backup. Late backups are harmless: `forecast` and `monitor-retrain` pass `--once-per-day`
+backup. Extra runs are harmless: `forecast` and `monitor-retrain` pass `--once-per-day`
 on automatic runs and exit without doing anything once today's forecast / monitoring
 pass exists, and `ingest` is incremental.
 
+For this check a day starts at 05:00 UTC, not at midnight. A backup can start almost a day
+late, and one that comes after midnight must not take the place of the new day's 05:40 run
+(engineering log §2, 2 and 16 Dec). A backup that starts between 05:00 and 05:40 still makes
+the new day's forecast, at most 40 minutes early.
+
 **The forecast's deadline.** A D+1 forecast counts only if it is issued by 12:00 Berlin on
 the day before its target day, when the day-ahead auction closes: 11:00 UTC in winter,
-10:00 UTC in summer. The 05:40 run has about 5 hours of margin (`forecast.deadline_margin_hours`).
-A later issue is stored and shown, but never scored (engineering log §9).
+10:00 UTC in summer. A later issue is stored and shown, but never scored (engineering log §9).
+Time left when each run starts (each forecast reports its own as
+`forecast.deadline_margin_hours`):
+
+| Run (UTC) | Winter | Summer |
+|---|---|---|
+| 05:40 | 5 h 20 min | 4 h 20 min |
+| 07:40 | 3 h 20 min | 2 h 20 min |
+| 09:40 | 1 h 20 min | 20 min |
+
+**If the 05:40 run fails,** the 07:40 and 09:40 runs try again by themselves. A usual cause is
+late data: the forecast needs all of yesterday's load, and SMARD sometimes publishes it hours
+late (engineering log §2, 3 Dec). If all three fail, start one by hand when the cause is gone,
+before the deadline: Actions → *forecast* → *Run workflow*. An outage that lasts past the
+deadline loses the day.
 
 ## Setting up the external scheduler (once)
 
@@ -49,8 +67,10 @@ Any service that can send a scheduled HTTP POST works; these steps use
 
    | Title | URL | Schedule |
    |---|---|---|
-   | forecast | `https://api.github.com/repos/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/workflows/forecast.yml/dispatches` | every day at 05:40 |
+   | forecast | `https://api.github.com/repos/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/workflows/forecast.yml/dispatches` | every day at 05:40, 07:40 and 09:40 (*Custom*: minute 40, hours 5, 7 and 9) |
    | ingest | `https://api.github.com/repos/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/workflows/ingest.yml/dispatches` | every hour at minute 20 |
+
+   The 07:40 and 09:40 runs are retries: without them, one failed run loses the day.
 
    In *Advanced* for both:
    - Request method: **POST**
@@ -74,7 +94,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
   tab (all green), and the dashboard's *Data coverage* (latest actual) and *last model
   forecast* timestamps. `python -m src.models.registry --show` prints the champion.
 - **`forecast` is red but the forecast step ran.** The refresh (ingest) failed, e.g. Open-Meteo down, and the job forecast from the stored data anyway; it stays red so the failure is seen. Check the refresh step's log; the next hourly `ingest` catches up.
-- **`monitor-retrain` is red but the pass ran.** Same as above: a failed refresh no longer skips the daily pass; it runs on the data already stored (kept current by the hourly `ingest`), and the job stays red so the failure is seen. The pass counts for the day (`--once-per-day`), so the backup run does not repeat it.
+- **`monitor-retrain` is red but the pass ran.** Same as above: a failed refresh no longer skips the daily pass; it runs on the data already stored (kept current by the hourly `ingest`), and the job stays red so the failure is seen. The pass counts for the day (`--once-per-day`), so the day's later runs do not repeat it.
 - **`ingest` is red with "Read timed out" from Open-Meteo** (`giving up on https://archive-api.open-meteo.com/v1/archive after 6 attempts: … Read timed out`, or the same for `previous-runs-api`, the weather forecast's fallback host, below). Read the number in brackets first:
   - `(read timeout=20.0)`: the provider stalled. The connection was made, then it sent nothing for 20 s on each of six attempts, about 5 minutes in all. A stall that clears in time shows only as `request succeeded on attempt N/6` in the log, and the job stays green.
   - `(read timeout=10.0)` (`5.0` on api.open-meteo.com): that number is the *connect* timeout. urllib3 reports a TLS handshake that never completes as a read timeout, so the runner could not reach that server at all. Retries in the same run do not help. In ingest #1071 (17 Nov 2026), every attempt to api.open-meteo.com (157.90.83.168) failed this way, while archive-api (5.9.98.12) answered in the same run; from a home PC the same request answered in 0.4 s.
@@ -133,8 +153,9 @@ Any service that can send a scheduled HTTP POST works; these steps use
   2. Actions → *bootstrap* → *Run workflow*, evaluate-only: tick **skip_backfill**, the
      champion's horizon (`registry --show`; currently **d_plus_1**), untick **promote**. Run it
      from `main` (A), then immediately from the branch (B, *Use workflow from*), so both see
-     the same data. Avoid roughly 05:30–07:00 and 08:30 UTC: both workflows share the
-     `promotion` queue with monitor-retrain, and a newer queued run cancels a waiting one.
+     the same data. Avoid roughly 05:30–10:00 UTC: both workflows share the `promotion`
+     queue with monitor-retrain, which starts after every `forecast` run, and a newer queued
+     run cancels a waiting one.
   3. Compare B with A on:
      - the CV mean MAE;
      - the paired folds (same validation windows, how many B wins);
@@ -284,7 +305,7 @@ $env:MLFLOW_TRACKING_URI = $env:DATABASE_URL
 Remove-Item Env:DATABASE_URL, Env:MLFLOW_TRACKING_URI
 ```
 
-Do it outside 05:30–07:00 and 08:30 UTC, when the forecast and monitor-retrain run. The
+Do it outside 05:30–10:00 UTC, when the forecast and monitor-retrain run. The
 monitor will not roll v6 back again: its promotion has its verdict, and a promotion made by
 hand is never checked. The promotion also ends the cooldown.
 
@@ -500,7 +521,7 @@ written.
 - **skip_backfill** ticked, **skip_training** unticked, horizon **d_plus_1**, **promote**
   unticked.
 
-Avoid roughly 05:30–07:00 and 08:30 UTC (the `promotion` queue, above). The run also logs a
+Avoid roughly 05:30–10:00 UTC (the `promotion` queue, above). The run also logs a
 training run to MLflow, so the `--promote-latest` warning above applies.
 
 In the log of the step *Out-of-sample backtest vs the official forecast*, keep:
@@ -553,10 +574,13 @@ sends five requests to Open-Meteo.
   permission error means a missing grant: use the owner connection string instead.
 
 **If the forecast trigger moves.** `ISSUE_TIME_UTC` in `src/monitoring/fair_backtest.py`
-(05:40 UTC) mirrors the external scheduler's `forecast` job. If that job ever moves earlier
-than 05:40 UTC, move the constant with it. Otherwise the replay would use weather forecasts
-that the live job did not have yet. A later trigger is safe, because the replay is then
-stricter than live.
+(05:40 UTC) mirrors the external scheduler's first `forecast` run of the day. If that run ever
+moves earlier than 05:40 UTC, move the constant with it. Otherwise the replay would use weather
+forecasts that the live job did not have yet. A later run, such as a retry, is safe, because
+the replay is then stricter than live.
+
+No run may move before 05:00 UTC unless `DAY_START_UTC` in `src/data/db.py` moves too:
+`--once-per-day` would count it for the day before, and it would do nothing.
 
 ## Schema migrations
 
@@ -723,7 +747,7 @@ ORDER BY 1, 2;
 
 1. **Before the window starts:** the PR is open and CI is green, so the merge is one click.
 2. **When:** right after an hourly `ingest` run is green (the scheduler starts it at :20).
-   Avoid 05:30–07:00 and around 08:30 UTC, when the forecast and monitor-retrain run. The
+   Avoid 05:30–10:00 UTC, when the forecast and monitor-retrain run. The
    merge follows within minutes, before the next :20 ingest.
 3. Neon → *Branches* → *Create branch* `backup-before-0002` from `main` (current data).
 4. Run the SQL above on `main` and note the results.
@@ -913,7 +937,7 @@ was pruned, so its horizon is unknown.
 
 1. **Before the window starts:** the PR is open and CI is green, so the merge is one click.
 2. **When:** right after an hourly `ingest` run is green (the scheduler starts it at :20).
-   Avoid 05:30–07:00 and around 08:30 UTC, when the forecast and monitor-retrain run. The
+   Avoid 05:30–10:00 UTC, when the forecast and monitor-retrain run. The
    merge follows within minutes, before the next :20 ingest.
 3. Neon → *Branches* → *Create branch* `backup-before-0003` from `main` (current data).
 4. Run the SQL above on `main` and note the results. The guard query returns no rows.
@@ -967,7 +991,7 @@ was pruned, so its horizon is unknown.
   after the deploy. Later on, prefer a forward fix.
 - **Code problem, right after the deploy:** run `.venv\Scripts\alembic downgrade 0002`
   against `main` first, then revert the merge and push. Do the two back to back, outside
-  05:30–07:00 UTC. In between, jobs on the new code stop with `SchemaError` and write
+  05:30–10:00 UTC. In between, jobs on the new code stop with `SchemaError` and write
   nothing, and the dashboard errors until the revert is deployed and the app rebooted.
 - **Data problem, within 6 hours of the restore point:** use Neon's instant restore to
   restore `main` to the noted UTC time. Data, schema version and tables return to their
