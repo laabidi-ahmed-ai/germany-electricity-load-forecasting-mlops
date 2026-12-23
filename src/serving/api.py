@@ -60,7 +60,7 @@ STATUS_TTL_SECONDS = 60.0  # champion pointer + data ages are re-read at most th
 # Ingest runs hourly and SMARD publishes ~1-2 h late: a normal age is under 3 h.
 MAX_ACTUAL_AGE_HOURS = 6.0
 # Same threshold as the Datadog monitor "No forecast today" (docs/observability.md), so
-# "stale forecast" means the same everywhere: one issue a day at ~05:40 UTC, plus slack.
+# "stale forecast" means the same everywhere: one issue a day, normally at ~05:40 UTC, plus slack.
 MAX_FORECAST_AGE_HOURS = 25.0
 # A failed reload of the same pointer is retried this often (each try downloads the bundle);
 # a CorruptBundleError is never retried for the same SHA - it will not load, ever.

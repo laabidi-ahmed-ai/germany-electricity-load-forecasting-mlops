@@ -27,8 +27,8 @@ and `runner:github` (or `runner:local` from a laptop — filter on `runner:githu
 | `weather.archive_age_hours` | ingest | hours since the newest stored weather-archive hour; normally −23 to +1 (archive-api returns rows up to 23:00 UTC of the current day). A failed archive fetch is only a warning up to 24, so this is what shows a real archive outage |
 | `forecast.age_hours` | ingest | hours since the latest model forecast was issued (a watchdog for the forecast job) |
 | `forecast.issued`, `forecast.hours`, `forecast.data_age_hours` | forecast | a forecast was stored; how many hours; how old the newest actual was at issue time |
-| `forecast.deadline_margin_hours` | forecast | hours from the issue to its deadline (D+1: 12:00 Berlin the day before); about +5 in winter, negative = too late to be scored |
-| `forecast.skipped` | forecast | a backup run found today's forecast already issued |
+| `forecast.deadline_margin_hours` | forecast | hours from the issue to its deadline (D+1: 12:00 Berlin the day before); in winter about +5 for the 05:40 run, +3 and +1 for its retries, an hour less in summer; negative = too late to be scored |
+| `forecast.skipped` | forecast | a retry or a backup run found today's forecast already issued; normal several times a day |
 | `model.mape`, `official.mape`, `model.improvement_pct` (tag `window:7d|30d`) | monitor | live accuracy head-to-head |
 | `forecast.on_time_pct` (tag `window:7d|30d`) | monitor | share of the window's hours that had a forecast issued by its deadline (any model version); the rest were late or missing |
 | `drift.share` | monitor | share of monitored columns that drifted |
@@ -40,7 +40,7 @@ and `runner:github` (or `runner:local` from a laptop — filter on `runner:githu
 | `retrain.rolled_back` | monitor | 1 on the pass in which the post-promotion check rolled a new champion back (engineering log §12); 0 on every other pass |
 | `post_promotion.pending` | monitor | 1 while a new champion waits for its 7 scored target days (no new challenger is trained meanwhile); 0 otherwise |
 | `post_promotion.improvement_pct` (tag `previous_version`) | monitor | the new champion's MAE against the previous one's, both replayed from the same inputs on the new champion's scored hours (+ = lower); only while a comparison exists |
-| `monitor.skipped` | monitor | a backup run found today's pass already recorded |
+| `monitor.skipped` | monitor | a later run found today's pass already recorded; normal, because the job starts after every `forecast` run |
 
 ## Setup (once, ~15 minutes)
 
@@ -92,10 +92,13 @@ Why these nine:
    No metrics at all for 3 h is itself the alert (the "no data" option).
 2. **Stale data** — ingest runs but SMARD stopped publishing (or a step keeps failing).
    Normal freshness is 1–3 h, because SMARD publishes with a delay.
-3. **No forecast today** — the forecast is issued around 05:42 UTC; if the next one is
-   missed, the ingest run at 06:20 UTC reports an age of ~24.6 h (warning) and the 07:20
+3. **No forecast today** — the forecast is normally issued around 05:42 UTC; if the next one
+   is missed, the ingest run at 06:20 UTC reports an age of ~24.6 h (warning) and the 07:20
    run ~25.6 h (alert). The hourly ingest reports this age, so the alert works even when
-   the forecast job never started.
+   the forecast job never started. The day is not lost yet: `forecast` runs again at 07:40
+   and 09:40 UTC, and a retry that works ends the alert. The age counts from the last
+   forecast, so on the day after a 09:40 retry the alert comes only at 11:20 UTC, after the
+   deadline.
 4. **Model error trigger fired** — the retrain code fires the error trigger when the
    champion's 7-day MAPE is over its horizon's limit (4.0 % for D+1, 3.5 % for the rolling
    day-ahead model) and the official forecast did no better on the same hours, or when it
@@ -105,6 +108,7 @@ Why these nine:
    is hard for both forecasts alerts only past the backstop. The retrain loop reacts on its
    own; this tells a human it is happening.
 5. **A job failed** — overlaps with GitHub's e-mails, but puts every signal in one place.
+   On a failing morning `forecast` runs three times, so it can send up to three e-mails.
 6. **Drift check unavailable** — the drift check is allowed to fail without failing the
    monitor job (so accuracy is still scored), which also means a broken drift check stays
    green on GitHub. This happened once: a new pandas major broke Evidently's import

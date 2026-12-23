@@ -51,7 +51,7 @@ CLI::
     python -m src.monitoring.retrain --check-only      # make monitor
     python -m src.monitoring.retrain                   # make retrain (acts only if triggered)
     python -m src.monitoring.retrain --force [--dry-run]   # also bypasses the cooldown
-    python -m src.monitoring.retrain --once-per-day    # automatic runs: one pass per UTC day
+    python -m src.monitoring.retrain --once-per-day    # automatic runs: one a day, from 05:00 UTC
 """
 
 from __future__ import annotations
@@ -743,7 +743,7 @@ def main(argv: list[str] | None = None) -> int:
         engine = db.get_engine(args.database_url)
         db.init_db(engine)
         if args.once_per_day and db.happened_today(db.latest_event_at(engine)):
-            print("Monitoring already ran today (UTC) - nothing to do.")
+            print("Monitoring already ran today (since 05:00 UTC) - nothing to do.")
             metrics.gauge("monitor.skipped", 1)
             return 0
         champion = registry.load_champion(engine)

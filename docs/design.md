@@ -22,8 +22,8 @@ The grid operators publish their own answer, the official day-ahead load forecas
 | When (UTC) | Job | What it does |
 |---|---|---|
 | Every hour | `ingest` | Reads the newest load, official forecast and weather, checks them and stores them |
-| 05:40 | `forecast` | Refreshes the data, then forecasts every hour of tomorrow, 00:00–24:00 Berlin time |
-| After each forecast | `monitor-retrain` | Scores past days against the real load and the official forecast, checks for drift, and trains a new model only if a trigger fires |
+| 05:40, retries at 07:40 and 09:40 | `forecast` | Refreshes the data, then forecasts every hour of tomorrow, 00:00–24:00 Berlin time. A retry does nothing if the forecast exists |
+| After `forecast`, once a day | `monitor-retrain` | Scores past days against the real load and the official forecast, checks for drift, and trains a new model only if a trigger fires |
 | On request | API | Returns the forecast (FastAPI) |
 | Always | Dashboard | Shows forecasts, accuracy, drift and every retraining decision (Streamlit) |
 
@@ -111,7 +111,7 @@ Every arrow is a scheduled job or an API call, and every part runs on a free tie
 
 ## 5. Model
 
-**What a feature may know.** The forecast for tomorrow is issued at 05:40 UTC, when the newest known load is from about 04:00 UTC. Tomorrow's hours are 19 to 43 hours after that. So each hour of tomorrow is forecast only from load at least 48 hours before that hour, which also leaves 4 to 5 hours of slack for a late publication. One rule in `src/features/horizons.py` decides this by column name, for training and serving alike.
+**What a feature may know.** The forecast for tomorrow is normally issued at 05:40 UTC, when the newest known load is from about 04:00 UTC. Tomorrow's hours are 19 to 43 hours after that. So each hour of tomorrow is forecast only from load at least 48 hours before that hour, which also leaves 4 to 5 hours of slack for a late publication. One rule in `src/features/horizons.py` decides this by column name, for training and serving alike.
 
 **The 19 features:**
 - load at the same hour 2 days ago and 1 week ago (2);

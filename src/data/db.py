@@ -66,6 +66,11 @@ DateLike = date | datetime | str | pd.Timestamp
 # forecast come from SMARD (the column stays in the key so another source can sit beside it).
 SOURCE_SMARD = "smard"
 
+# When a day starts for the once-per-day guard (``happened_today``). GitHub's backup cron can
+# start almost a day late: a run just after midnight still belongs to the day before, and
+# must not take the place of the new day's 05:40 run.
+DAY_START_UTC = pd.Timedelta(hours=5)
+
 # ``kind`` of a monitoring event: one per pass - a clear pass is a check, a pass that ran the
 # champion/challenger (triggered or forced) is a retrain. Here so the dashboard can share them.
 EVENT_CHECK = "check"
@@ -590,11 +595,14 @@ def latest_event_at(engine: Engine) -> pd.Timestamp | None:
 
 
 def happened_today(ts: pd.Timestamp | None, now: pd.Timestamp | None = None) -> bool:
-    """True if ``ts`` falls on the same UTC calendar day as ``now`` (default: the current time)."""
+    """True if ``ts`` falls on the same day as ``now`` (default: the current time).
+
+    A day starts at ``DAY_START_UTC``, not at midnight.
+    """
     if ts is None:
         return False
     now = pd.Timestamp.now(tz="UTC") if now is None else to_utc(now)
-    return to_utc(ts).normalize() == now.normalize()
+    return (to_utc(ts) - DAY_START_UTC).normalize() == (now - DAY_START_UTC).normalize()
 
 
 def _timestamp_bound(

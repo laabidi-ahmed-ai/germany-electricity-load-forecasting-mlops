@@ -24,8 +24,8 @@ boto3 for a 3 MB file that fits in a table row.
 | Workflow | Trigger | What it does | Install |
 |---|---|---|---|
 | `ingest.yml` | hourly, external trigger at `:20` (GitHub cron `:15` as backup) + manual (`incremental` / `backfill`) | SMARD load + official day-ahead forecast, Open-Meteo weather → DB | `requirements/ingest.txt` only (~1 min) |
-| `forecast.yml` | daily 05:40 UTC, external trigger (GitHub cron as backup) + manual (`force` to re-issue) | incremental ingest → champion (from DB) → forecast for the champion's horizon (currently D+1, tomorrow 00:00–24:00 Berlin; scored only if issued by 12:00 Berlin today) → `load_forecast_model` + its weather inputs | full project |
-| `monitor_retrain.yml` | when `forecast` completes (GitHub cron 08:30 UTC as backup) + manual (`auto` / `check-only` / `force`, `dry_run`) | performance vs actuals & official forecast, Evidently drift, triggers → champion/challenger → promote only if it wins | full project |
+| `forecast.yml` | daily 05:40 UTC, retries at 07:40 and 09:40, external trigger (GitHub cron as backup) + manual (`force` to re-issue) | incremental ingest → champion (from DB) → forecast for the champion's horizon (currently D+1, tomorrow 00:00–24:00 Berlin; scored only if issued by 12:00 Berlin today) → `load_forecast_model` + its weather inputs | full project |
+| `monitor_retrain.yml` | when `forecast` completes, one pass a day (GitHub cron 08:30 UTC as backup) + manual (`auto` / `check-only` / `force`, `dry_run`) | performance vs actuals & official forecast, Evidently drift, triggers → champion/challenger → promote only if it wins | full project |
 | `bootstrap.yml` | manual, once | backfill 2021-03-01→now → features → train + CV → register & export champion → first forecast → monitoring check | full project |
 | `ci.yml` | push / PR | ruff + pytest (integration tests excluded) | dev extras |
 
@@ -115,7 +115,8 @@ Roughly 100–150 MB after a year, comfortably inside the tier.
 - GitHub disables scheduled workflows after 60 days without a push. Any commit re-arms them.
 - GitHub's cron is best-effort: here it ran the daily jobs 4–8 hours late and the hourly
   ingest only ~4–5 times a day ([engineering log §1](engineering-log.md)). That is why an external scheduler starts
-  them, and why the automatic forecast / monitoring runs are guarded to once per UTC day.
+  them, and why the automatic forecast / monitoring runs are guarded to once per day. That day
+  starts at 05:00 UTC, because a backup run can come after midnight.
   The ingest jobs are idempotent and incremental (each re-reads an overlap window: 48 h of
   load, 7 days of archived weather), so a re-run does not duplicate rows and a late or
   failed run mostly delays data: gaps inside the overlap window are repaired on the next

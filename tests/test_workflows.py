@@ -247,6 +247,15 @@ def test_the_fair_backtest_issue_is_not_later_than_the_forecast_schedule() -> No
     assert scheduled >= ISSUE_TIME_UTC
 
 
+@pytest.mark.parametrize("name", ["forecast.yml", "monitor_retrain.yml"])
+def test_backup_crons_are_not_earlier_than_the_start_of_the_day(name: str) -> None:
+    """The once-per-day guard would count an earlier run for the day before and skip it."""
+    from src.data.db import DAY_START_UTC
+
+    minute, hour, *_ = load(name)["on"]["schedule"][0]["cron"].split()
+    assert timedelta(hours=int(hour), minutes=int(minute)) >= DAY_START_UTC
+
+
 def test_daily_jobs_run_once_per_day_and_monitor_follows_the_forecast() -> None:
     """GitHub's cron is only a backup (it ran 5-8 h late); a late backup must not re-issue."""
     fc = load("forecast.yml")

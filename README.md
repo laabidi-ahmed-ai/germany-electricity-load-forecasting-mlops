@@ -49,7 +49,7 @@ GitHub Actions runs every job, so no computer of mine has to stay on. A LightGBM
 - **Retraining has guardrails.** A new model must beat the live one by 3 % on data neither has seen, and its recipe must beat the simple rules. If it still does worse once live, it is rolled back. So far the system has trained 8 challengers on its own and rejected all 8. Details: [the promotion policy](docs/engineering-log.md#12-the-promotion-policy-a-cv-gate-a-cooldown-and-a-check-on-the-live-record)
 - **Real production problems, solved.** GitHub's scheduler ran the jobs 4 to 8 hours late, a new pandas release silently broke the drift check while every job stayed green, and the weather provider went down for hours. Each has a root cause and a fix. Details: [the incident log](docs/engineering-log.md#2-incident-log)
 - **Nothing leaks from the future.** Each hour of tomorrow is forecast only from load at least 48 hours before that hour, and tests check this rule.
-- **Safe to change.** 591 tests, 94 % test coverage (lines and branches together), locked dependencies for every scheduled job, CI and Docker, database migrations rehearsed on a copy of production, and alerts on what the jobs do, not only on crashes.
+- **Safe to change.** More than 590 tests, 94 % test coverage (lines and branches together), locked dependencies for every scheduled job, CI and Docker, database migrations rehearsed on a copy of production, and alerts on what the jobs do, not only on crashes.
 
 ## Tech stack
 
@@ -90,7 +90,7 @@ Without `make`, use the commands in the [Makefile](Makefile). To run your own co
 ## Limits and next steps
 
 - The model knows nationwide holidays only. Its worst day of the backtest year was Corpus Christi, a holiday in some states. Next: Christmas, bridge days and regional holidays.
-- One forecast attempt each morning is too few: 3 of the 30 days to 21 December had no forecast on time, 2 of them during a SMARD outage. Next: retries before noon.
+- The forecast needs fresh load from SMARD. 3 of the 30 days to 21 December had no forecast on time, each time because that load was late. The job now tries up to three times before noon, but a long outage still loses the day. Later: a fallback model that needs only older load.
 - It gives one number per hour. Later: prediction intervals, a deep-learning comparison, and separate forecasts for Germany's four grid areas.
 
 ## License and data
