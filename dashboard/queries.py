@@ -101,15 +101,21 @@ def coverage(engine: Engine) -> dict[str, Any]:
 def latest_forecast_frame(engine: Engine, *, context_hours: int = 48) -> pd.DataFrame:
     """The most recently issued forecast with actuals and the official forecast on the same hours.
 
-    Includes ``context_hours`` of history before the forecast window so the chart
-    shows where the forecast picks up from. Columns: ``timestamp_utc, model_mw,
-    official_mw, actual_mw, issued_at, model_version, horizon``; rows outside the forecast
-    window have ``model_mw`` NaN.
+    Starts ``context_hours`` before the forecast window, so the chart also shows how the earlier
+    forecasts did. Columns: ``timestamp_utc, model_mw, past_model_mw, official_mw, actual_mw,
+    issued_at, model_version, horizon``.
+
+    ``model_mw`` is that latest issue, on time or not: NaN before the forecast window.
+    ``past_model_mw`` is the forecast each earlier hour is scored with (its latest on-time issue,
+    any version): NaN if there is none, and always inside the window. ``issued_at``,
+    ``model_version`` and ``horizon`` belong to the latest issue on every row: they do not
+    describe ``past_model_mw``.
     """
     forecast = db.read_latest_model_forecast(engine)
     cols = [
         "timestamp_utc",
         "model_mw",
+        "past_model_mw",
         "official_mw",
         "actual_mw",
         "issued_at",
@@ -119,10 +125,15 @@ def latest_forecast_frame(engine: Engine, *, context_hours: int = 48) -> pd.Data
     if forecast.empty:
         return pd.DataFrame(columns=cols)
     forecast = forecast.rename(columns={"forecast_mw": "model_mw"})
-    start = forecast["timestamp_utc"].min() - pd.Timedelta(hours=context_hours)
+    window_start = forecast["timestamp_utc"].min()
+    start = window_start - pd.Timedelta(hours=context_hours)
     end = forecast["timestamp_utc"].max()
 
     hours = pd.DataFrame({"timestamp_utc": pd.date_range(start, end, freq="h", tz="UTC")})
+    before = hours[hours["timestamp_utc"] < window_start]
+    past = metrics.latest_on_time_issues(metrics.model_issues(engine, before)).rename(
+        columns={"forecast_mw": "past_model_mw"}
+    )[["timestamp_utc", "past_model_mw"]]
     actual = db.read_load(engine, start=start, end=end).rename(columns={"load_mw": "actual_mw"})
     official = db.read_table(
         engine, db.LoadForecastOfficial, start=start, end=end, source=SOURCE_SMARD
@@ -132,6 +143,7 @@ def latest_forecast_frame(engine: Engine, *, context_hours: int = 48) -> pd.Data
             forecast[["timestamp_utc", "model_mw", "issued_at", "model_version", "horizon"]],
             how="left",
         )
+        .merge(past, how="left")
         .merge(official, how="left")
         .merge(actual, how="left")
     )
@@ -223,14 +235,6 @@ def window_summary(
 def daily_accuracy(aligned: pd.DataFrame) -> pd.DataFrame:
     """Per UTC day: MAE / MAPE of model and official forecast plus hours scored."""
     return metrics.daily_metrics(aligned)
-
-
-def official_only_summary(
-    base: pd.DataFrame, *, days: int, as_of: pd.Timestamp | None = None
-) -> dict[str, Any]:
-    """The official forecast scored alone over the last ``days`` of ``base`` - the bar to beat."""
-    as_of = as_of if as_of is not None else pd.Timestamp.now(tz="UTC").floor("h")
-    return {"days": days, **metrics.official_accuracy(base, as_of, days)}
 
 
 # --- Monitoring events: drift signals + retraining timeline ---

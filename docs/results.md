@@ -13,7 +13,7 @@ How good the forecast is, how it was measured, and what the numbers do not show.
 
 - **Same task:** every hour of tomorrow, 00:00–24:00 Berlin time, forecast the day before.
 - **Same hours, same source:** both are scored on exactly the same hours, against the actual load of the same SMARD region (Germany).
-- **On time only:** my forecast counts only if it was issued by 12:00 Berlin on the day before, when the day-ahead auction closes. A late forecast is stored and shown, but never scored.
+- **On time only:** my forecast counts only if it was issued by 12:00 Berlin on the day before, when the day-ahead auction closes. A late forecast is stored, and shown while it is the newest one, but never scored.
 - **Two measures:** MAE is the average error in MW, MAPE the average error in %. "Lower" compares MAEs unless it says otherwise.
 
 ## 2. Live record

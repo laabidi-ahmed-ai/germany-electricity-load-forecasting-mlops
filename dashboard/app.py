@@ -27,6 +27,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from config.settings import get_settings  # noqa: E402
 from dashboard import queries as q  # noqa: E402
 from src.data.db import EVENT_CHECK, EVENT_POST_PROMOTION, EVENT_RETRAIN  # noqa: E402
+from src.features.horizons import D_PLUS_1, DAY_AHEAD  # noqa: E402
 
 CACHE_TTL_SECONDS = 10 * 60
 COLORS = {
@@ -37,6 +38,8 @@ COLORS = {
     "bad": "#dc2626",
 }
 PLOT_TEMPLATE = "plotly_white"
+# What each horizon forecasts, in words; any other horizon is shown by its stored name.
+TASKS = {DAY_AHEAD.name: "next 24 hours", D_PLUS_1.name: "tomorrow"}
 NA = "–"  # noqa: RUF001 - en dash shown for missing values
 
 
@@ -80,7 +83,6 @@ def load_accuracy(url: str, days: int) -> dict[str, Any]:
         "windows": [
             q.window_summary(aligned, days=d, as_of=as_of, status=status) for d in q.WINDOWS_DAYS
         ],
-        "official_only": q.official_only_summary(base, days=max(q.WINDOWS_DAYS), as_of=as_of),
     }
 
 
@@ -129,14 +131,48 @@ def on_time_text(window: dict[str, Any]) -> str:
     return "" if pct is None else f" · on time {pct:.0f} %"
 
 
+def unjudged_text(window: dict[str, Any]) -> str:
+    """Why a window has no score yet: too few scored hours."""
+    return f"{window['n_hours']} hour(s) scored so far · needs {q.MIN_WINDOW_HOURS} to judge"
+
+
+def comparison_text(window: dict[str, Any]) -> str:
+    """The model's average error against the official one, in words, better or worse."""
+    if not window["judged"]:
+        return unjudged_text(window)
+    side = "lower" if window["model_beats_official"] else "higher"
+    return f"{abs(window['improvement_pct']):.1f} % {side} than the official forecast"
+
+
 # --- Panels ---
 def panel_headline(head: dict[str, Any], acc: dict[str, Any], tz: str) -> None:
     champ, cov = head["champion"], head["coverage"]
-    w7 = next(w for w in acc["windows"] if w["days"] == 7)
-    official30 = acc["official_only"]
+    windows = {w["days"]: w for w in acc["windows"]}
+    w7, w30 = windows[7], windows[30]
 
     c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
+        if w30["judged"]:
+            st.metric(
+                "Model error · last 30 days",
+                fmt_mw(w30["model_mae"]),
+                delta=f"{-w30['improvement_pct']:+.1f} % vs official",  # minus: a lower error
+                delta_color="inverse",
+            )
+            st.caption(
+                f"MAPE {fmt_pct(w30['model_mape'])} · {w30['n_hours']} hours{on_time_text(w30)} · "
+                f"last 7 days: {comparison_text(w7)}"
+            )
+        else:
+            st.metric("Model error · last 30 days", NA)
+            st.caption(unjudged_text(w30) + on_time_text(w30))
+    with c2:
+        st.metric("Official error · last 30 days", fmt_mw(w30.get("official_mae")))
+        st.caption(
+            f"MAPE {fmt_pct(w30.get('official_mape'))} · the benchmark to beat, "
+            "on the same hours as the model"
+        )
+    with c3:
         if champ is None:
             st.metric("Champion model", "none yet")
             st.caption("No exported model - run the bootstrap workflow.")
@@ -147,31 +183,6 @@ def panel_headline(head: dict[str, Any], acc: dict[str, Any], tz: str) -> None:
                 f"promoted {fmt_ts(champ['promoted_at'], tz, '%Y-%m-%d')} · "
                 f"CV MAPE {fmt_pct(cv)} · {champ['n_versions']} version(s)"
             )
-    with c2:
-        if w7["judged"]:
-            gap = w7["model_mape"] - w7["official_mape"]
-            st.metric(
-                "Model MAPE · last 7 days",
-                fmt_pct(w7["model_mape"]),
-                delta=f"{gap:+.2f} pp vs official",
-                delta_color="inverse",
-            )
-            st.caption(
-                f"{w7['n_hours']} forecast hours scored against actuals · "
-                f"every version live in the window{on_time_text(w7)}"
-            )
-        else:
-            st.metric("Model MAPE · last 7 days", NA)
-            st.caption(
-                f"{w7['n_hours']} hour(s) scored so far · needs {q.MIN_WINDOW_HOURS} to judge"
-                + on_time_text(w7)
-            )
-    with c3:
-        st.metric("Official forecast MAPE · 30 days", fmt_pct(official30["mape"]))
-        st.caption(
-            f"the benchmark to beat · {official30['n_hours']} hours, "
-            "including those without a model forecast"
-        )
     with c4:
         pct = cov["completeness_pct"]
         st.metric("Data coverage", NA if pct is None else f"{pct:.1f} %")
@@ -222,6 +233,14 @@ def panel_forecast(frame: pd.DataFrame, tz: str) -> None:
     fig.add_trace(
         go.Scatter(
             x=x,
+            y=frame["past_model_mw"],
+            name="Past model forecasts",  # no version: older ones may have issued them
+            line={"color": COLORS["model"], "width": 1.5},
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x,
             y=frame["model_mw"],
             name=f"Model forecast (v{version})",
             line={"color": COLORS["model"], "width": 3},
@@ -242,7 +261,8 @@ def panel_forecast(frame: pd.DataFrame, tz: str) -> None:
         yaxis_title="MW",
         xaxis_title=f"time ({tz})",
         hovermode="x unified",
-        legend={"orientation": "h", "y": 1.08, "x": 0},
+        # on a phone the legend takes several rows: let it grow upwards, not over the lines
+        legend={"orientation": "h", "yanchor": "bottom", "y": 1.02, "x": 0},
     )
     st.plotly_chart(fig, width="stretch")
 
@@ -252,20 +272,19 @@ def panel_forecast(frame: pd.DataFrame, tz: str) -> None:
     else:
         late = due["n_hours"] - due["n_on_time"]
         timing = f"{late} of {due['n_hours']} hours issued after their deadline: kept, not scored"
-    parts = [
-        f"Issued {fmt_ts(issued, tz)} · {timing} · {len(window)} hours · "
-        f"{len(observed)} already have actuals"
-    ]
-    if len(scored) >= 1:
-        model_mae = q.compute_metrics(scored["actual_mw"], scored["model_mw"])["mae"]
-        official_mae = q.compute_metrics(scored["actual_mw"], scored["official_mw"])["mae"]
-        parts.append(
-            f"so far, on {len(scored)} scored hour(s): model MAE {fmt_mw(model_mae)} · "
-            f"official MAE {fmt_mw(official_mae)}"
-        )
-    else:
-        parts.append("no hour scored yet")
-    st.caption(" — ".join(parts))
+    text = f"Issued {fmt_ts(issued, tz)} · {timing} · {len(window)} hours"
+    if not observed.empty:  # usually the window is tomorrow: nothing to say about actuals yet
+        text += f" · {len(observed)} already have actuals — "
+        if scored.empty:
+            text += "no hour scored yet"
+        else:
+            model_mae = q.compute_metrics(scored["actual_mw"], scored["model_mw"])["mae"]
+            official_mae = q.compute_metrics(scored["actual_mw"], scored["official_mw"])["mae"]
+            text += (
+                f"so far, on {len(scored)} scored hour(s): model MAE {fmt_mw(model_mae)} · "
+                f"official MAE {fmt_mw(official_mae)}"
+            )
+    st.caption(text)
 
 
 def panel_accuracy(acc: dict[str, Any], head: dict[str, Any], days: int, tz: str) -> None:
@@ -337,7 +356,6 @@ def panel_accuracy(acc: dict[str, Any], head: dict[str, Any], days: int, tz: str
             xaxis={
                 "title": f"UTC day · last {days} days",
                 "tickformat": "%b %d",
-                "dtick": 86_400_000,
             },
             hovermode="x unified",
             legend={"orientation": "h", "y": 1.1, "x": 0},
@@ -450,18 +468,20 @@ def panel_monitoring(mon: dict[str, Any], tz: str) -> None:
                 {
                     "version": versions["version"].map(lambda v: f"v{v}"),
                     "champion": versions["is_champion"].map({True: "⭐", False: ""}),
+                    "task": versions["horizon"].map(lambda h: TASKS.get(h, h)),
+                    "CV MAPE": versions["cv_mape"].map(fmt_pct),
                     "trained on": versions.apply(
                         lambda r: (
                             f"{fmt_ts(r['train_start'], tz, '%Y-%m-%d')} → {fmt_ts(r['train_end'], tz, '%Y-%m-%d')}"
                         ),
                         axis=1,
                     ),
-                    "CV MAPE": versions["cv_mape"].map(fmt_pct),
                     "exported": versions["created_at"].map(lambda t: fmt_ts(t, tz)),
                     "promoted": versions["promoted_at"].map(lambda t: fmt_ts(t, tz)),
                 }
             )
             st.dataframe(shown, hide_index=True, width="stretch")
+            st.caption("Compare the CV MAPE only between versions with the same task.")
 
     st.markdown("**Retraining timeline**")
     if timeline.empty:

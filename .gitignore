@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 
 # --- data & ML artifacts (generated locally, never committed) --------------
 data/*
