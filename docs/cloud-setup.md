@@ -88,6 +88,8 @@ psycopg) - no LightGBM / MLflow / Evidently - so it boots in well under a minute
    Without it, each new table needs its own `GRANT SELECT` (docs/operations.md does it for
    each migration). (Supabase: same, from the SQL editor.)
 3. Deploy. Queries are cached for 10 minutes; the *Refresh data* button clears the cache.
+   The page opens in the light theme, also in a dark-mode browser (`.streamlit/config.toml`),
+   because the chart colours are made for a light background.
 
 Locally: `make dashboard` (or the `dashboard` service in `docker-compose.yml`) uses
 whatever `DATABASE_URL` is in `.env`, falling back to the SQLite file.

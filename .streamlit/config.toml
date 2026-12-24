@@ -1,0 +1,4 @@
+# The chart colours are made for a light page: in a dark-mode browser the line of the
+# actual load almost disappears. So the dashboard opens in the light theme for everyone.
+[theme]
+base = "light"
