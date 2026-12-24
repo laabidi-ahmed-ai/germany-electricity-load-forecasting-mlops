@@ -39,9 +39,9 @@ flowchart LR
     DB --> D["Dashboard<br/>and API"]
 ```
 
-GitHub Actions runs every job, so no computer of mine has to stay on. A LightGBM model forecasts from the load 2 and 7 days earlier, the calendar and the weather forecast. The result on the live dashboard, with tomorrow in blue:
+GitHub Actions runs every job, so no computer of mine has to stay on. A LightGBM model forecasts from the load 2 and 7 days earlier, the calendar and the weather forecast. The live dashboard shows the result. The thick blue line is my forecast for tomorrow, the thin one my forecasts for the two days before, next to the actual load in black:
 
-<a href="https://germany-electricity-load-forecasting.streamlit.app"><img alt="Live dashboard on 21 December 2026: actual load, official forecast, and my forecast for the next day" src="docs/images/dashboard.png" width="620"></a>
+<a href="https://germany-electricity-load-forecasting.streamlit.app"><img alt="Live dashboard on 24 December 2026: actual load, official forecast, my past forecasts, and my forecast for the next day" src="docs/images/dashboard.png" width="620"></a>
 
 ## What makes it different
 
