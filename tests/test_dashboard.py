@@ -6,18 +6,20 @@ import json
 import os
 import subprocess
 import sys
+import tomllib
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
+from sqlalchemy import delete
 from sqlalchemy.engine import Engine
 
 from config.settings import PROJECT_ROOT
 from dashboard import queries as q
 from src.data import db
-from src.features.horizons import D_PLUS_1
+from src.features.horizons import D_PLUS_1, DAY_AHEAD, LOCAL_TZ
 from src.models.evaluate import compute_metrics
 
 START = pd.Timestamp("2024-01-01T00:00Z")
@@ -114,6 +116,23 @@ def issue(
     )
 
 
+def export_version(engine: Engine, version: str, *, horizon: str, cv_mape: float) -> None:
+    db.store_model_artifact(
+        engine,
+        name=q.MODEL_NAME,
+        version=version,
+        horizon=horizon,
+        features="[]",
+        train_start=START.to_pydatetime(),
+        train_end=(START + pd.Timedelta(days=5)).to_pydatetime(),
+        metrics=json.dumps({"lightgbm_mape_mean": cv_mape, "lightgbm_mae_mean": 1000.0}),
+        bundle=b"zip",
+        bundle_sha256="0" * 64,
+        bundle_bytes=3,
+        created_at=datetime(2024, 1, int(version) * 3, tzinfo=UTC),
+    )
+
+
 @pytest.fixture
 def seeded(engine: Engine) -> Engine:
     """Ten days of actuals + official forecast, two forecast issues, two model versions, events."""
@@ -163,21 +182,8 @@ def seeded(engine: Engine) -> Engine:
         db.LoadForecastModel,
         issue(LATE_HOURS, 99_999.0, version="1", issued_at=LATE_ISSUED_AT),
     )
-    for version, cv_mape in (("1", 3.1), ("2", 2.4)):
-        db.store_model_artifact(
-            engine,
-            name=q.MODEL_NAME,
-            version=version,
-            horizon=D_PLUS_1.name,
-            features="[]",
-            train_start=START.to_pydatetime(),
-            train_end=(START + pd.Timedelta(days=5)).to_pydatetime(),
-            metrics=json.dumps({"lightgbm_mape_mean": cv_mape, "lightgbm_mae_mean": 1000.0}),
-            bundle=b"zip",
-            bundle_sha256="0" * 64,
-            bundle_bytes=3,
-            created_at=datetime(2024, 1, int(version) * 3, tzinfo=UTC),
-        )
+    export_version(engine, "1", horizon=D_PLUS_1.name, cv_mape=3.1)
+    export_version(engine, "2", horizon=D_PLUS_1.name, cv_mape=2.4)
     db.set_champion(engine, q.MODEL_NAME, "2")
     db.insert_monitoring_event(
         engine,
@@ -232,6 +238,21 @@ def seeded(engine: Engine) -> Engine:
     return engine
 
 
+def run_app(engine: Engine, monkeypatch: pytest.MonkeyPatch):
+    """The page on ``engine``'s database, rendered without a browser."""
+    from streamlit.testing.v1 import AppTest
+
+    monkeypatch.setenv("DATABASE_URL", str(engine.url))
+    at = AppTest.from_file(str(PROJECT_ROOT / "dashboard" / "app.py"), default_timeout=60).run()
+    assert not at.exception, [e.value for e in at.exception]
+    return at
+
+
+def chart(at, index: int) -> dict:
+    """The page's ``index``-th chart as Plotly JSON."""
+    return json.loads(at.get("plotly_chart")[index].proto.spec)
+
+
 # --- Headline ---
 def test_champion_and_versions(seeded: Engine) -> None:
     champ = q.champion(seeded)
@@ -257,8 +278,6 @@ def test_coverage(seeded: Engine) -> None:
 
 
 def test_coverage_counts_gaps(seeded: Engine) -> None:
-    from sqlalchemy import delete
-
     with seeded.begin() as conn:
         conn.execute(
             delete(db.LoadActual).where(
@@ -290,6 +309,30 @@ def test_latest_forecast_frame_is_the_latest_issue_with_context(seeded: Engine) 
     assert q.deadline_status(late)["n_on_time"] == 0
 
 
+def test_past_forecasts_are_the_scored_ones_and_stop_at_the_forecast_window(
+    seeded: Engine,
+) -> None:
+    only_late = pd.date_range("2024-01-02T23:00Z", "2024-01-03T22:00Z", freq="h")  # due 2 Jan 11:00
+    late = issue(only_late, 88_888.0, version="1", issued_at=pd.Timestamp("2024-01-02T12:00Z"))
+    db.upsert_dataframe(seeded, db.LoadForecastModel, late)
+
+    frame = q.latest_forecast_frame(seeded, context_hours=24 * 9).set_index("timestamp_utc")
+    window = frame.index[frame["model_mw"].notna()]
+    past = frame["past_model_mw"]
+    # Drawn = scored: the same hours, the same values, whichever version issued them.
+    before = window[0] - pd.Timedelta(hours=1)
+    scored = aligned_last(seeded, days=30, as_of=before).set_index("timestamp_utc")
+    assert set(scored["model_version"]) == {"1", "2"}
+    assert past.dropna().to_dict() == scored["model_mw"].to_dict()
+    # A late issue is never drawn: not where an on-time one exists, not where it is the only one.
+    assert past[only_late].isna().all() and past[LATE_HOURS].notna().all()
+    assert not past.isin([88_888.0, 99_999.0]).any()
+    # Nothing inside the window, although v1 also forecast its first hour on time.
+    issues = q.model_issues(seeded, pd.DataFrame({"timestamp_utc": window}))
+    assert set(issues.loc[issues["on_time"], "model_version"]) == {"1", "2"}
+    assert past[window].isna().all()
+
+
 def make_latest_issue_late(engine: Engine) -> pd.DatetimeIndex:
     """A forced re-issue after the auction for Berlin 10 Jan, whose hours all have actuals."""
     hours = pd.date_range("2024-01-09T23:00Z", "2024-01-10T22:00Z", freq="h")  # due 9 Jan 11:00
@@ -311,18 +354,29 @@ def test_so_far_mae_uses_only_the_scored_hours_of_the_shown_issue(seeded: Engine
     assert q.scored_hours(window).empty  # observed, but issued after the deadline
 
 
+def forecast_caption(at) -> str:
+    (caption,) = [c.value for c in at.caption if c.value.startswith("Issued")]
+    return caption
+
+
 def test_forecast_caption_shows_no_mae_when_no_hour_is_scored(
     seeded: Engine, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from streamlit.testing.v1 import AppTest
-
     make_latest_issue_late(seeded)
-    monkeypatch.setenv("DATABASE_URL", str(seeded.url))
-    at = AppTest.from_file(str(PROJECT_ROOT / "dashboard" / "app.py"), default_timeout=60).run()
-    assert not at.exception, [e.value for e in at.exception]
-    (caption,) = [c.value for c in at.caption if c.value.startswith("Issued")]
+    caption = forecast_caption(run_app(seeded, monkeypatch))
     assert "24 of 24 hours issued after their deadline" in caption
-    assert "no hour scored yet" in caption and "MAE" not in caption
+    assert "24 already have actuals — no hour scored yet" in caption and "MAE" not in caption
+
+
+def test_forecast_caption_does_not_mention_actuals_before_there_are_any(
+    seeded: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with seeded.begin() as conn:  # the only hour of the window that has an actual
+        first_hour = pd.Timestamp("2024-01-10T23:00Z").to_pydatetime()
+        conn.execute(delete(db.LoadActual).where(db.LoadActual.timestamp_utc == first_hour))
+    assert forecast_caption(run_app(seeded, monkeypatch)) == (
+        "Issued 2024-01-10 07:40 · on time (deadline 2024-01-10 12:00) · 24 hours"
+    )
 
 
 def test_a_late_reissue_is_kept_but_never_scored(seeded: Engine) -> None:
@@ -406,25 +460,6 @@ def test_daily_accuracy(seeded: Engine) -> None:
     assert (daily["model_mae"].iloc[:5] > daily["official_mae"].iloc[:5]).all()
     assert (daily["model_mae"].iloc[5:] < daily["official_mae"].iloc[5:]).all()
     assert q.daily_accuracy(aligned.iloc[0:0]).empty
-
-
-def test_official_only_summary_works_before_any_model_forecast(engine: Engine) -> None:
-    ts = pd.date_range(START, periods=48, freq="h", tz="UTC")
-    load = daily_curve(48)
-    db.upsert_dataframe(
-        engine,
-        db.LoadActual,
-        pd.DataFrame({"timestamp_utc": ts, "load_mw": load, "source": "smard"}),
-    )
-    db.upsert_dataframe(
-        engine,
-        db.LoadForecastOfficial,
-        pd.DataFrame({"timestamp_utc": ts, "forecast_mw": load * 1.02, "source": "smard"}),
-    )
-    base = q.actual_vs_official(engine, days=30, as_of=ts[-1])
-    s = q.official_only_summary(base, days=30, as_of=ts[-1])
-    assert s["n_hours"] == 48 and s["mape"] == pytest.approx(2.0)
-    assert aligned_last(engine, days=30, as_of=ts[-1]).empty
 
 
 # --- Monitoring ---
@@ -679,8 +714,7 @@ def test_everything_handles_an_empty_database(engine: Engine) -> None:
     assert cov["first_actual"] is None and cov["n_hours"] == 0 and cov["completeness_pct"] is None
     assert q.latest_forecast_frame(engine).empty
     assert aligned_last(engine, days=30).empty
-    base = q.actual_vs_official(engine, days=30)
-    assert base.empty and q.official_only_summary(base, days=30)["mape"] is None
+    assert q.actual_vs_official(engine, days=30).empty
     events = q.monitoring_events(engine)
     assert events.empty and q.latest_check(events) is None and q.event_timeline(events).empty
 
@@ -710,22 +744,18 @@ def test_describe_database_never_leaks_credentials_or_the_host() -> None:
 
 # --- The page itself ---
 def test_app_renders_every_panel(seeded: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
-    from streamlit.testing.v1 import AppTest
-
-    monkeypatch.setenv("DATABASE_URL", str(seeded.url))
-    at = AppTest.from_file(str(PROJECT_ROOT / "dashboard" / "app.py"), default_timeout=60).run()
-    assert not at.exception, [e.value for e in at.exception]
+    at = run_app(seeded, monkeypatch)
     assert not at.error
 
     labels = [m.label for m in at.metric]
     assert labels[:5] == [
+        "Model error · last 30 days",
+        "Official error · last 30 days",
         "Champion model",
-        "Model MAPE · last 7 days",
-        "Official forecast MAPE · 30 days",
         "Data coverage",
         "Collecting since",
     ]
-    assert at.metric[0].value == "v2"
+    assert at.metric[2].value == "v2"
     assert at.metric[4].value == "2024-01-01"
     subheaders = [s.value for s in at.subheader]
     assert subheaders == [
@@ -737,13 +767,150 @@ def test_app_renders_every_panel(seeded: Engine, monkeypatch: pytest.MonkeyPatch
     assert any("so far, on 1 scored hour(s): model MAE" in c.value for c in at.caption)
 
 
-def test_app_renders_an_empty_database(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
-    from streamlit.testing.v1 import AppTest
+def seed_until_now(
+    engine: Engine, model_error_mw: float, *, last_week_error_mw: float | None = None
+) -> int:
+    """35 days of data ending now, because the page scores up to the real time.
 
-    monkeypatch.setenv("DATABASE_URL", str(engine.url))
-    at = AppTest.from_file(str(PROJECT_ROOT / "dashboard" / "app.py"), default_timeout=60).run()
-    assert not at.exception, [e.value for e in at.exception]
-    assert at.metric[0].value == "none yet"
+    The official forecast is 2,000 MW off, the model ``model_error_mw`` (in the last 7 days
+    ``last_week_error_mw``). On two days no forecast was on time - one has none, one only a late
+    one - and there both are 20,000 MW off, so counting these hours would show. Returns the
+    scored hours of the 30-day window.
+    """
+    now = pd.Timestamp.now(tz="UTC").floor("h")
+    # One hour beyond now: the window stays full if the hour changes before the page is rendered.
+    ts = pd.Series(
+        pd.date_range(now - pd.Timedelta(days=35), now + pd.Timedelta(hours=1), freq="h")
+    )
+    day = ts.dt.tz_convert(LOCAL_TZ).dt.normalize()
+    today = now.tz_convert(LOCAL_TZ).normalize()
+    never, late = day == today - pd.DateOffset(days=12), day == today - pd.DateOffset(days=20)
+    on_time = ~(never | late)
+
+    load = pd.Series(daily_curve(len(ts)))
+    error = pd.Series(model_error_mw, index=ts.index)
+    if last_week_error_mw is not None:
+        error[ts > now - pd.Timedelta(days=7)] = last_week_error_mw
+    for table, column, values in (
+        (db.LoadActual, "load_mw", load),
+        (db.LoadForecastOfficial, "forecast_mw", load + np.where(on_time, 2_000.0, 20_000.0)),
+    ):
+        rows = pd.DataFrame({"timestamp_utc": ts, column: values, "source": "smard"})
+        db.upsert_dataframe(engine, table, rows)
+    in_time = issue(pd.DatetimeIndex(ts[on_time]), (load + error)[on_time].to_numpy(), version="3")
+    too_late = issue(
+        pd.DatetimeIndex(ts[late]),
+        (load + 20_000.0)[late].to_numpy(),
+        version="3",
+        issued_at=ts[late].min(),
+    )
+    db.upsert_dataframe(engine, db.LoadForecastModel, pd.concat([in_time, too_late]))
+    return 24 * 30 - int((never | late).sum())
+
+
+@pytest.mark.parametrize(
+    ("error_mw", "last_week_error_mw", "delta", "color", "last_week"),
+    [
+        (1_500.0, None, "-25.0 % vs official", "GREEN", "25.0 % lower"),
+        (2_500.0, None, "+25.0 % vs official", "RED", "25.0 % higher"),
+        (1_000.0, 3_000.0, "-", "GREEN", "50.0 % higher"),  # better, but not in the last week
+    ],
+)
+def test_first_row_compares_both_forecasts_on_the_hours_forecast_on_time(
+    engine: Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    error_mw: float,
+    last_week_error_mw: float | None,
+    delta: str,
+    color: str,
+    last_week: str,
+) -> None:
+    from streamlit.proto.Metric_pb2 import Metric
+
+    n_hours = seed_until_now(engine, error_mw, last_week_error_mw=last_week_error_mw)
+    at = run_app(engine, monkeypatch)
+    model, official = at.metric[0], at.metric[1]
+    if last_week_error_mw is None:
+        assert model.value == f"{error_mw:,.0f} MW"
+    assert official.value == "2,000 MW"  # the 20,000 MW hours without an on-time forecast are out
+    assert model.delta.startswith(delta) and Metric.MetricColor.Name(model.color) == color
+    small_text = at.main.caption[0].value
+    assert small_text.startswith("MAPE ")
+    assert f" · {n_hours} hours · on time {100 * n_hours / 720:.0f} % · " in small_text
+    assert small_text.endswith(f"last 7 days: {last_week} than the official forecast")
+
+
+def test_first_row_judges_nothing_below_a_day_of_scored_hours(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Right after the first forecast ever: too few scored hours, and no past forecast to draw."""
+    now = pd.Timestamp.now(tz="UTC").floor("h")
+    ts = pd.Series(pd.date_range(now - pd.Timedelta(days=3), now, freq="h"))
+    for table, column, value in (
+        (db.LoadActual, "load_mw", 50_000.0),
+        (db.LoadForecastOfficial, "forecast_mw", 52_000.0),
+    ):
+        rows = pd.DataFrame({"timestamp_utc": ts, column: value, "source": "smard"})
+        db.upsert_dataframe(engine, table, rows)
+    hours = pd.DatetimeIndex(ts[-14:-4])
+    due = D_PLUS_1.issue_deadline(hours[0])
+    first = issue(hours, 51_000.0, version="1", issued_at=due - V1_LEAD)
+    db.upsert_dataframe(engine, db.LoadForecastModel, first)
+
+    at = run_app(engine, monkeypatch)
+    assert [m.value for m in at.metric[:2]] == ["–", "–"] and at.metric[0].delta == ""  # noqa: RUF001
+    assert at.main.caption[0].value == "10 hour(s) scored so far · needs 24 to judge"
+    assert q.latest_forecast_frame(engine)["past_model_mw"].isna().all()
+
+
+def test_main_chart_draws_past_forecasts_thinner_and_without_a_version(
+    seeded: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    traces = {trace["name"]: trace for trace in chart(run_app(seeded, monkeypatch), 0)["data"]}
+    assert set(traces) == {
+        "Official day-ahead forecast",
+        "Past model forecasts",
+        "Model forecast (v2)",
+        "Actual load",
+    }
+    past, latest = traces["Past model forecasts"], traces["Model forecast (v2)"]
+    assert past["line"]["color"] == latest["line"]["color"]
+    assert past["line"]["width"] < latest["line"]["width"]
+    drawn = [[y is not None for y in trace["y"]] for trace in (past, latest)]
+    assert drawn == [[True] * 48 + [False] * 24, [False] * 48 + [True] * 24]
+
+
+def test_daily_chart_does_not_force_a_label_on_every_day(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seed_until_now(engine, 1_500.0)
+    axis = chart(run_app(engine, monkeypatch), 1)["layout"]["xaxis"]
+    assert axis["title"]["text"] == "UTC day · last 90 days"
+    assert "dtick" not in axis and "tickvals" not in axis  # Plotly picks dates that fit
+
+
+def test_versions_table_names_the_task_of_each_version(
+    seeded: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    export_version(seeded, "3", horizon=DAY_AHEAD.name, cv_mape=2.0)
+    export_version(seeded, "4", horizon="weekly", cv_mape=5.0)  # a name the page does not know
+    at = run_app(seeded, monkeypatch)
+    table = next(d.value for d in at.dataframe if "CV MAPE" in d.value)
+    assert list(table.columns[:4]) == ["version", "champion", "task", "CV MAPE"]
+    assert dict(zip(table["version"], table["task"], strict=True)) == {
+        "v4": "weekly",
+        "v3": "next 24 hours",
+        "v2": "tomorrow",
+        "v1": "tomorrow",
+    }
+    assert "Compare the CV MAPE only between versions with the same task." in [
+        c.value for c in at.caption
+    ]
+
+
+def test_app_renders_an_empty_database(engine: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    at = run_app(engine, monkeypatch)
+    assert [m.value for m in at.metric[:3]] == ["–", "–", "none yet"]  # noqa: RUF001
     assert any("No model forecast" in i.value for i in at.info)
 
 
@@ -756,6 +923,12 @@ def test_app_reports_an_unreachable_database(monkeypatch: pytest.MonkeyPatch, tm
     at = AppTest.from_file(str(PROJECT_ROOT / "dashboard" / "app.py"), default_timeout=60).run()
     assert not at.exception
     assert at.error and "Could not read the database" in at.error[0].value
+
+
+def test_the_page_opens_in_the_light_theme() -> None:
+    """In the dark theme the line of the actual load is almost invisible."""
+    config = PROJECT_ROOT / ".streamlit" / "config.toml"
+    assert tomllib.loads(config.read_text(encoding="utf-8"))["theme"]["base"] == "light"
 
 
 def test_dashboard_requirements_cover_its_imports() -> None:
