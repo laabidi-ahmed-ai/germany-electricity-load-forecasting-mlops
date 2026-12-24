@@ -23,7 +23,8 @@ the new day's forecast, at most 40 minutes early.
 
 **The forecast's deadline.** A D+1 forecast counts only if it is issued by 12:00 Berlin on
 the day before its target day, when the day-ahead auction closes: 11:00 UTC in winter,
-10:00 UTC in summer. A later issue is stored and shown, but never scored (engineering log §9).
+10:00 UTC in summer. A later issue is stored, and shown while it is the newest one, but never
+scored (engineering log §9).
 Time left when each run starts (each forecast reports its own as
 `forecast.deadline_margin_hours`):
 
