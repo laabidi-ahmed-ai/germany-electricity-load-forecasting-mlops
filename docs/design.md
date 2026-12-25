@@ -107,7 +107,7 @@ Every arrow is a scheduled job or an API call, and every part runs on a free tie
 
 **Period.** From 1 March 2021. The pandemic before that is left out because its demand patterns are not representative.
 
-**Checks.** Every batch is validated before it is stored, and a daily scan repairs old gaps ([engineering log §14](engineering-log.md#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings)).
+**Checks.** Every batch is validated before it is stored: up to 3 rows with a value outside its plausible range are left out and the rest is stored, while 4 or more refuse the whole batch. A daily scan repairs old gaps ([engineering log §14](engineering-log.md#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings)).
 
 ## 5. Model
 
