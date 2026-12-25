@@ -1,12 +1,15 @@
 """Data-validation checks run on every ingested batch before it touches the DB.
 
-Checks on hourly load frames (``[timestamp_utc, load_mw]``):
+First, ``drop_bad_rows`` leaves out up to ``MAX_BAD_ROWS`` rows that hold a value outside its
+range (``VALUE_RANGES``), so one bad value does not block the good ones. Then the rest must
+pass every check below: one failed check refuses the whole batch.
+
+Checks on hourly load frames (``[timestamp_utc, load_mw]``), actual or official forecast:
 
 * not empty, and at least ``min_rows`` rows
 * timestamps are tz-aware UTC, unique and sorted
 * no NaN / non-positive load
-* the *mean* load lies in a sane national range (default 20 000 - 90 000 MW)
-* the share of individual hours outside that range stays below ``max_outlier_frac``
+* the *mean* load and every single hour lie in a sane national range (20 000 - 90 000 MW)
 * time gaps > 1 hour are reported (as warnings: SMARD publishes with a lag and
   occasionally misses hours; gaps are handled downstream in feature engineering)
 
@@ -26,6 +29,7 @@ from dataclasses import dataclass, field
 
 import pandas as pd
 
+from src.data.db import to_utc
 from src.data.weather_client import GERMAN_CITIES, SOURCE_FORECAST
 
 log = logging.getLogger(__name__)
@@ -43,6 +47,15 @@ WEATHER_RANGES: dict[str, tuple[float, float]] = {
     "cloud_cover": (0.0, 100.0),  # %
     "relative_humidity_2m": (0.0, 100.0),  # %
 }
+# The range of every ingested column. The official forecast is the same quantity as the load.
+VALUE_RANGES: dict[str, tuple[float, float]] = {
+    "load_mw": (LOAD_MIN_MW, LOAD_MAX_MW),
+    "forecast_mw": (LOAD_MIN_MW, LOAD_MAX_MW),
+    **WEATHER_RANGES,
+}
+# How many bad rows a batch may lose, whatever its size. The forecast bridges up to 3 missing
+# hours of load (src.serving.forecast); more bad values mean the provider changed something.
+MAX_BAD_ROWS = 3
 # A dropped variable is 100 % missing, a missing city 20 % (of five); a few hours where
 # one variable ends earlier than the others stay well below this.
 WEATHER_MAX_NAN_SHARE = 0.10
@@ -114,11 +127,48 @@ def find_gaps(timestamps: pd.Series, freq: pd.Timedelta = ONE_HOUR) -> list[Gap]
     return gaps
 
 
+def drop_bad_rows(df: pd.DataFrame, *, step: str) -> tuple[pd.DataFrame, int]:
+    """Leave single bad rows out of a batch; returns the rest and how many were left out.
+
+    A row is bad if a value lies outside its range (``VALUE_RANGES``). Two bad values in one
+    row count once, and a missing value is not a bad one. With more than ``MAX_BAD_ROWS`` bad
+    rows, or only bad ones, ``df`` comes back unchanged: the strict check that must follow
+    (``validate_load`` / ``validate_weather``) then refuses the whole batch.
+
+    The row is dropped, never replaced by NULL or a corrected value, so an older good value
+    for that hour stays in the table. Each bad row is logged under the name of the ingest
+    ``step``; of a refused batch, the first ``MAX_BAD_ROWS``.
+    """
+    ranges = {col: limits for col, limits in VALUE_RANGES.items() if col in df}
+    values = df[list(ranges)].apply(pd.to_numeric, errors="coerce")
+    outside = pd.DataFrame(
+        {col: (values[col] < lo) | (values[col] > hi) for col, (lo, hi) in ranges.items()}
+    )
+    bad = outside.any(axis=1).to_numpy()
+    n_bad = int(bad.sum())
+    leave_out = 0 < n_bad <= MAX_BAD_ROWS and n_bad < len(df)
+
+    for n, i in enumerate(bad.nonzero()[0][:MAX_BAD_ROWS], start=1):
+        place = f"{to_utc(df['timestamp_utc'].iloc[i]):%Y-%m-%d %H:%M} UTC"
+        if "city" in df:
+            place += f", {df['city'].iloc[i]}"
+        found = ", ".join(
+            f"{col} = {values[col].iloc[i]:.10g} (allowed {lo:g} to {hi:g})"
+            for col, (lo, hi) in ranges.items()
+            if outside[col].iloc[i]
+        )
+        outcome = "left out" if leave_out else "batch refused"
+        log.warning("%s: bad row %d of %d, %s: %s: %s", step, n, n_bad, outcome, place, found)
+
+    if not leave_out:
+        return df, 0
+    return df[~bad].reset_index(drop=True), n_bad
+
+
 def validate_load(
     df: pd.DataFrame,
     *,
     min_rows: int = 1,
-    max_outlier_frac: float = 0.01,
     max_gap_warning_hours: int = 24,
     raise_on_error: bool = True,
 ) -> ValidationReport:
@@ -165,15 +215,9 @@ def validate_load(
             f"mean load {report.mean_load_mw:,.0f} MW outside sane range [{lo:,.0f}, {hi:,.0f}]"
         )
 
-    outliers = (load < lo) | (load > hi)
-    report.outlier_rows = int(outliers.sum())
-    frac = report.outlier_rows / len(df)
-    if frac > max_outlier_frac:
-        report.errors.append(
-            f"{report.outlier_rows} rows ({frac:.2%}) outside [{lo:,.0f}, {hi:,.0f}] MW"
-        )
-    elif report.outlier_rows:
-        report.warnings.append(f"{report.outlier_rows} rows outside [{lo:,.0f}, {hi:,.0f}] MW")
+    report.outlier_rows = int(((load < lo) | (load > hi)).sum())
+    if report.outlier_rows:
+        report.errors.append(f"{report.outlier_rows} rows outside [{lo:,.0f}, {hi:,.0f}] MW")
 
     report.gaps = find_gaps(ts.drop_duplicates())
     for gap in report.gaps:
@@ -221,14 +265,15 @@ def validate_weather(
 
     Errors: no rows; timestamps not UTC; duplicate ``(timestamp_utc, city)``; city names
     that are not exactly ``expected_cities`` (default: ``GERMAN_CITIES``); a variable whose
-    NaN share exceeds ``max_nan_share``; any value outside ``WEATHER_RANGES``; and, with
-    ``forecast_until``, ``source=forecast`` rows that end before that hour (a stale or cut-off
-    forecast). Any NaN at all is a warning.
+    NaN share exceeds ``max_nan_share``; any value outside ``WEATHER_RANGES`` (the callers
+    leave out single bad rows before, ``drop_bad_rows``); and, with ``forecast_until``,
+    ``source=forecast`` rows that end before that hour (a stale or cut-off forecast). Any NaN
+    at all is a warning.
 
     The NaN share is counted on the grid of every hour from the batch's own first to last
-    hour times every expected city, a missing row counting as NaN in every variable. An
-    answer that ends earlier than requested is therefore not "missing": lateness is judged
-    by the archive's age (``src.data.ingest``), not here.
+    hour times every expected city, a missing row - also one left out as bad - counting as
+    NaN in every variable. An answer that ends earlier than requested is therefore not
+    "missing": lateness is judged by the archive's age (``src.data.ingest``), not here.
     """
     cities = set(expected_cities if expected_cities is not None else CITY_NAMES)
     report = WeatherReport(rows=len(df))

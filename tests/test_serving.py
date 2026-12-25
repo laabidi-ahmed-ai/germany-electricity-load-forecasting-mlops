@@ -17,7 +17,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError, OperationalError
 
-from src.data import db
+from src.data import db, validation
 from src.data._http import FetchError
 from src.data.weather_client import WEATHER_VARS, City
 from src.features.build_features import TARGET, build_features
@@ -25,6 +25,7 @@ from src.features.horizons import D_PLUS_1, DAY_AHEAD, HORIZONS, NOWCAST, select
 from src.models.registry import CorruptBundleError, LoadedModel
 from src.serving import api, batch_forecast
 from src.serving.forecast import (
+    MAX_FILLED_GAP_HOURS,
     NoDataError,
     build_serving_features,
     calendar_day_window,
@@ -327,6 +328,55 @@ def test_an_invalid_forecast_fetch_is_logged_and_writes_nothing(
     assert db.count_rows(seeded, db.WeatherHourly) == before
     assert "weather forecast refused, nothing written" in caplog.text
     assert re.search(match, caplog.text)
+
+
+def bad_radiation(n_rows: int):
+    """An edit that makes city B's radiation impossible in the first ``n_rows`` target hours."""
+    hours = forecast_window(LAST_ACTUAL)[:n_rows]
+
+    def edit(df: pd.DataFrame) -> pd.DataFrame:
+        bad = df["timestamp_utc"].isin(hours) & (df["city"] == "B")
+        return df.assign(shortwave_radiation=df["shortwave_radiation"].mask(bad, 1310.5))
+
+    return edit
+
+
+def test_one_bad_row_of_a_forecast_fetch_is_left_out(seeded, day_ahead_features, caplog) -> None:
+    client = EditedWeatherClient(LAST_ACTUAL, bad_radiation(1))
+    with caplog.at_level(logging.WARNING):
+        result = make_day_ahead_forecast(
+            seeded, fake_model(day_ahead_features), weather_client=client
+        )
+
+    first = forecast_window(LAST_ACTUAL)[0]
+    assert (
+        f"weather_forecast: bad row 1 of 1, left out: {first:%Y-%m-%d %H:%M} UTC, B: "
+        "shortwave_radiation = 1310.5 (allowed 0 to 1200)"
+    ) in caplog.text
+    used = result.weather
+    assert len(used) == 24 * len(CITIES) - 1  # the rest is stored and used
+    assert used.loc[used["timestamp_utc"] == first, "city"].tolist() == ["A"]
+    assert result.frame.filter(like="_de_avg").notna().all().all()  # the other city fills the hour
+
+
+def test_four_bad_rows_refuse_the_fetch_and_the_forecast_goes_on(
+    seeded, day_ahead_features, caplog
+) -> None:
+    before = db.count_rows(seeded, db.WeatherHourly)
+    client = EditedWeatherClient(LAST_ACTUAL, bad_radiation(4))
+    with caplog.at_level(logging.WARNING):
+        result = make_day_ahead_forecast(
+            seeded, fake_model(day_ahead_features), weather_client=client
+        )
+    assert db.count_rows(seeded, db.WeatherHourly) == before
+    assert "weather forecast refused, nothing written" in caplog.text
+    assert caplog.text.count("of 4, batch refused:") == 3
+    assert len(result.frame) == 24 and np.isfinite(result.frame["forecast_mw"]).all()
+
+
+def test_the_forecast_can_bridge_every_load_hour_a_batch_may_lose() -> None:
+    """Three bad hours in a row become a three-hour hole, which serving still interpolates."""
+    assert validation.MAX_BAD_ROWS <= MAX_FILLED_GAP_HOURS
 
 
 def failing_fetch(self, **kwargs):

@@ -1,5 +1,5 @@
 """End-to-end ingestion tests (backfill + incremental) with fake clients and SQLite, plus the
-archive- and forecast-failure rules and the gap scan."""
+archive- and forecast-failure rules, the gap scan and the rule for single bad rows."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from sqlalchemy.exc import OperationalError
 from src.data import db, ingest
 from src.data.smard_client import SmardClient, week_end_ms
 from src.data.validation import DataValidationError, find_gaps
-from src.data.weather_client import WEATHER_VARS, City, WeatherClient
+from src.data.weather_client import GERMAN_CITIES, WEATHER_VARS, City, WeatherClient
 from src.observability import JobMetrics
 from tests.conftest import (
     DST_WEEK_STARTS_MS,
@@ -36,6 +36,7 @@ def make_clients(
     weeks: dict[int, int] | None = None,
     weather_end: str = "2021-04-04T21:00",
     smard_routes_override: dict | None = None,
+    cities: tuple[City, ...] = CITIES,
 ) -> tuple[ingest.Clients, FakeSession]:
     routes = smard_routes_override or smard_routes(SMARD_BASE, "DE", weeks)
     routes[ARCHIVE] = open_meteo_route("2021-03-21T23:00", weather_end)
@@ -45,7 +46,7 @@ def make_clients(
         smard=SmardClient(session=session, base_url=SMARD_BASE, region="DE"),
         weather=WeatherClient(
             session=session,
-            cities=CITIES,
+            cities=cities,
             archive_url=ARCHIVE,
             forecast_base_url=FORECAST_BASE,
             previous_runs_url=FALLBACK,
@@ -192,14 +193,14 @@ def test_weather_forecast_reports_whether_the_fallback_host_served(engine) -> No
     clients, session = make_clients()
     now = pd.Timestamp("2021-04-05T00:00Z")
     first = by_source(ingest.run_incremental(engine, clients, sources=("weather",), now=now))
-    assert first["weather_forecast"].gauges == {"weather.forecast_fallback": 0}
+    assert first["weather_forecast"].gauges["weather.forecast_fallback"] == 0
 
     # api.open-meteo.com refuses (HTTP 404 is final), the previous-runs host answers.
     session.routes[FALLBACK] = session.routes.pop(f"{FORECAST_BASE}/forecast")
     second = by_source(ingest.run_incremental(engine, clients, sources=("weather",), now=now))
     assert second["weather_forecast"].status == "ok"
     assert second["weather_forecast"].rows == first["weather_forecast"].rows
-    assert second["weather_forecast"].gauges == {"weather.forecast_fallback": 1}
+    assert second["weather_forecast"].gauges["weather.forecast_fallback"] == 1
 
 
 # --- archive failures: a warning while the stored archive is fresh (Step 12) ---
@@ -825,6 +826,263 @@ def test_official_revisions_are_recorded_only_for_new_or_changed_values(engine) 
     assert list(history["forecast_mw"]) == [old, old + 500.0]  # the earlier value is kept
     latest = db.read_table(engine, db.LoadForecastOfficial, start=hour, end=hour)
     assert latest["forecast_mw"].tolist() == [old + 500.0]  # the scores use the latest value
+
+
+# --- single bad rows are left out ---
+# Every hour of the default fake SMARD files (2021-03-21T23:00Z to 2021-04-04T21:00Z).
+SMARD_SPAN = {"start": "2021-03-21", "end": "2021-04-05", "sources": ("smard",)}
+
+
+def set_smard(session: FakeSession, filter_id: int, values: dict[pd.Timestamp, float]) -> None:
+    """Change single hours in the fake SMARD week files (410 = load, 411 = official forecast)."""
+    by_ms = {int(ts.timestamp() * 1000): value for ts, value in values.items()}
+    for url, payload in session.routes.items():
+        if f"/{filter_id}_DE_hour_" in url:
+            for point in payload["series"]:
+                point[1] = by_ms.get(point[0], point[1])
+
+
+def with_weather(route, city: int, values: dict[str, dict[str, float]]):
+    """``route`` with ``{hour: {variable: value}}`` changed for one city (by position)."""
+
+    def changed(url, params):
+        payloads = route(url, params)
+        hourly = payloads[city]["hourly"]
+        for hour, row in values.items():
+            for var, value in row.items():
+                hourly[var][hourly["time"].index(hour)] = value
+        return payloads
+
+    return changed
+
+
+def bad_row_lines(caplog) -> list[str]:
+    return [r.getMessage() for r in caplog.records if ": bad row " in r.getMessage()]
+
+
+def smard_hours(n_hours: int, bad: list[float]) -> tuple[ingest.Clients, pd.DatetimeIndex]:
+    """Clients whose SMARD answers ``n_hours`` hours; the bad values are the 11th hour onwards."""
+    clients, session = make_clients(weeks={DST_WEEK_STARTS_MS[1]: n_hours})
+    hours = pd.date_range("2021-03-29T08:00Z", periods=len(bad), freq="h")
+    set_smard(session, 410, dict(zip(hours, bad, strict=True)))
+    return clients, hours
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [[95_000.0], [5_000.0], [0.0], [-5.0], [95_000.0, 5_000.0, 0.0], [5_000.0, 0.0, -5.0]],
+)
+def test_up_to_three_bad_load_hours_are_left_out_of_48(engine, caplog, bad) -> None:
+    clients, hours = smard_hours(48, bad)
+    with caplog.at_level(logging.WARNING):
+        smard = by_source(ingest.run_backfill(engine, clients, **SMARD_SPAN))["smard"]
+
+    assert smard.status == "warning" and not smard.failed
+    assert smard.message == ("1 bad row left out" if len(bad) == 1 else "3 bad rows left out")
+    assert smard.gauges == {"ingest.dropped_rows": len(bad)}
+    stored = db.read_load(engine)
+    assert smard.rows == len(stored) == 48 - len(bad)
+    assert not set(hours) & set(stored["timestamp_utc"])  # no row at all, not a 0 or a NULL
+    assert bad_row_lines(caplog) == [
+        f"smard: bad row {n} of {len(bad)}, left out: 2021-03-29 {7 + n:02d}:00 UTC: "
+        f"load_mw = {value:.0f} (allowed 20000 to 90000)"
+        for n, value in enumerate(bad, start=1)
+    ]
+
+
+@pytest.mark.parametrize("bad", [[95_000.0, 5_000.0, 0.0, -5.0], [0.0] * 4])
+def test_four_bad_load_hours_refuse_all_48(engine, caplog, bad) -> None:
+    clients, _ = smard_hours(48, bad)
+    with caplog.at_level(logging.WARNING):
+        smard = by_source(ingest.run_backfill(engine, clients, **SMARD_SPAN))["smard"]
+    assert smard.failed and smard.error_kind == ingest.ERROR_VALIDATION
+    assert "4 rows outside [20,000, 90,000] MW" in smard.message
+    assert smard.gauges == {}  # nothing stored, nothing to count
+    assert db.count_rows(engine, db.LoadActual) == 0
+    lines = bad_row_lines(caplog)
+    assert len(lines) == 3  # the first three
+    assert lines[0].startswith("smard: bad row 1 of 4, batch refused: 2021-03-29 08:00 UTC: load")
+
+
+@pytest.mark.parametrize(("n_bad", "stored"), [(1, 2_999), (4, 0)])
+def test_the_limit_is_the_same_for_a_batch_of_3000_hours(engine, n_bad: int, stored: int) -> None:
+    """Below 1 % of the batch, bad values used to be stored: 4 of 3,000 are 0.13 %."""
+    clients, _ = smard_hours(3_000, [95_000.0] * n_bad)
+    span = {**SMARD_SPAN, "end": "2021-08-01"}  # 3,000 hours from 2021-03-28T22:00Z end in July
+    smard = by_source(ingest.run_backfill(engine, clients, **span))["smard"]
+    assert smard.failed is (stored == 0)
+    load = db.read_load(engine)["load_mw"]
+    assert len(load) == stored and not (load > 90_000).any()
+
+
+def test_an_older_good_value_stays_when_smard_later_sends_a_bad_one(engine) -> None:
+    clients, session = make_clients()
+    ingest.run_incremental(engine, clients, sources=("smard",), now=NOW)
+    before = db.read_load(engine).set_index("timestamp_utc")["load_mw"]
+
+    spoiled, corrected = pd.date_range("2021-04-04T10:00Z", periods=2, freq="h")
+    set_smard(session, 410, {spoiled: 95_000.0, corrected: 60_123.0})
+    results = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
+    assert results["smard"].status == "warning"
+    after = db.read_load(engine).set_index("timestamp_utc")["load_mw"]
+    assert after[spoiled] == before[spoiled] and len(after) == len(before)
+    assert after[corrected] == 60_123.0  # the rest of the batch is stored
+
+
+def test_a_later_good_value_fills_the_hole_in_a_normal_run(engine) -> None:
+    clients, session = make_clients()
+    hour = pd.Timestamp("2021-04-04T10:00Z")
+    set_smard(session, 410, {hour: 0.0})
+    first = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
+    assert first["smard"].status == "warning" and first["smard"].rows == 334
+    assert hour not in set(db.read_load(engine)["timestamp_utc"])
+
+    set_smard(session, 410, {hour: 60_123.0})
+    second = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
+    assert second["smard"].status == "ok" and second["smard"].gauges == {"ingest.dropped_rows": 0}
+    assert db.read_load(engine).set_index("timestamp_utc")["load_mw"][hour] == 60_123.0
+
+
+def test_the_gap_scan_leaves_bad_rows_out_and_fills_the_hole_later(engine, caplog) -> None:
+    """Older than the overlap, only the scan reads the hour again; its log lines name the scan."""
+    clients, session = make_clients()
+    hour = OLD_HOLE[0]
+    set_smard(session, 410, {hour: 95_000.0})
+    ingest.run_backfill(engine, clients, **SMARD_SPAN)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING):
+        still_bad = by_source(ingest.run_gap_scan(engine, clients, sources=("smard",)))
+    assert still_bad["smard_gaps"].gauges == {"ingest.gap_hours": 1}  # no metric for left-out rows
+    assert bad_row_lines(caplog) == [
+        "smard_gaps: bad row 1 of 1, left out: 2021-03-24 05:00 UTC: "
+        "load_mw = 95000 (allowed 20000 to 90000)"
+    ]
+    assert "still missing after re-fetch - the provider has no valid value for them" in caplog.text
+    assert hour not in set(db.read_load(engine)["timestamp_utc"])
+
+    set_smard(session, 410, {hour: 60_123.0})
+    ingest.run_gap_scan(engine, clients, sources=("smard",))
+    assert db.read_load(engine).set_index("timestamp_utc")["load_mw"][hour] == 60_123.0
+    assert ingest.run_gap_scan(engine, clients)[0].gauges == {"ingest.gap_hours": 0}
+
+
+def test_a_bad_official_forecast_value_is_left_out_without_a_revision(engine) -> None:
+    clients, session = make_clients()
+    ingest.run_incremental(engine, clients, sources=("smard",), now=NOW)
+    spoiled, revised = pd.date_range("2021-04-04T10:00Z", periods=2, freq="h")
+
+    def values(model, hour: pd.Timestamp) -> list[float]:
+        return db.read_table(engine, model, start=hour, end=hour)["forecast_mw"].tolist()
+
+    old = values(db.LoadForecastOfficial, spoiled)
+    set_smard(session, 411, {spoiled: 95_000.0, revised: 50_123.0})
+    results = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
+    step = results["smard_forecast"]
+    assert step.status == "warning"
+    assert step.message == "1 bad row left out; 1 new/changed hours"
+    assert values(db.LoadForecastOfficial, spoiled) == old
+    assert values(db.LoadForecastOfficialRevision, spoiled) == old  # the bad value left no trace
+    assert values(db.LoadForecastOfficial, revised) == [50_123.0]
+    assert len(values(db.LoadForecastOfficialRevision, revised)) == 2
+
+    revisions = db.count_rows(engine, db.LoadForecastOfficialRevision)
+    four = pd.date_range("2021-04-04T05:00Z", periods=4, freq="h")
+    set_smard(session, 411, {spoiled: 50_000.0, **dict.fromkeys(four, 0.0)})
+    results = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
+    assert results["smard_forecast"].failed
+    assert db.count_rows(engine, db.LoadForecastOfficialRevision) == revisions
+
+
+def weather_row(engine, city: str, hour: str) -> dict:
+    ts = pd.Timestamp(f"{hour}Z")
+    (row,) = db.read_table(engine, db.WeatherHourly, start=ts, end=ts, city=city).to_dict("records")
+    return row
+
+
+def test_one_bad_radiation_value_does_not_block_the_other_599_rows(engine, caplog) -> None:
+    """Ingest #1301, #1772 and #1797 (26 Nov to 15 Dec 2026): one value refused 600 rows."""
+    clients, session = make_clients(cities=GERMAN_CITIES)
+    first = forecast_step(engine, clients, NOW)
+    assert first.status == "ok" and first.rows == 600
+    hour, next_hour = "2021-04-06T12:00", "2021-04-06T13:00"
+    before = weather_row(engine, "Munich", hour)
+
+    url = f"{FORECAST_BASE}/forecast"
+    new_values = {hour: {"shortwave_radiation": 1310.5}, next_hour: {"temperature_2m": 21.5}}
+    session.routes[url] = with_weather(session.routes[url], 2, new_values)
+    with caplog.at_level(logging.WARNING):
+        step = forecast_step(engine, clients, NOW)
+
+    assert step.status == "warning" and step.rows == 599
+    assert step.message == "1 bad row left out"
+    assert step.gauges == {"ingest.dropped_rows": 1, "weather.forecast_fallback": 0}
+    assert bad_row_lines(caplog) == [
+        "weather_forecast: bad row 1 of 1, left out: 2021-04-06 12:00 UTC, Munich: "
+        "shortwave_radiation = 1310.5 (allowed 0 to 1200)"
+    ]
+    assert weather_row(engine, "Munich", hour) == before  # untouched, ingested_at included
+    assert weather_row(engine, "Munich", next_hour)["temperature_2m"] == 21.5
+
+
+def test_bad_weather_forecast_rows_are_counted_not_values(engine) -> None:
+    clients, session = make_clients(cities=GERMAN_CITIES)
+    url = f"{FORECAST_BASE}/forecast"
+    good = session.routes[url]
+    two_bad_values = {"shortwave_radiation": 1310.5, "relative_humidity_2m": 101.0}
+    hours = [f"2021-04-06T{h:02d}:00" for h in range(4)]
+
+    session.routes[url] = with_weather(good, 0, dict.fromkeys(hours[:3], two_bad_values))
+    three = forecast_step(engine, clients, NOW)  # six bad values in three rows
+    assert three.status == "warning" and three.rows == 597
+    stored = db.count_rows(engine, db.WeatherHourly, source="forecast")
+
+    session.routes[url] = with_weather(good, 0, dict.fromkeys(hours, two_bad_values))
+    four = forecast_step(engine, clients, NOW)
+    assert four.failed
+    assert four.message.startswith("validation: 4 shortwave_radiation values outside")
+    assert db.count_rows(engine, db.WeatherHourly, source="forecast") == stored
+
+
+def test_bad_weather_archive_rows_follow_the_same_rule(engine) -> None:
+    clients, session = seeded_weather(engine)
+    good = session.routes[ARCHIVE]
+    hours = [f"2021-04-03T{h:02d}:00" for h in range(4)]
+    before = weather_row(engine, "B", hours[0])
+
+    session.routes[ARCHIVE] = with_weather(good, 1, {hours[0]: {"wind_speed_10m": -1.0}})
+    results = by_source(ingest.run_incremental(engine, clients, sources=("weather",), now=NOW))
+    assert results["weather_archive"].status == "warning"
+    assert results["weather_archive"].message == "1 bad row left out"
+    assert results["weather_archive"].rows == 335 * len(CITIES) - 1
+    assert weather_row(engine, "B", hours[0]) == before
+    assert weather_row(engine, "A", hours[0])["ingested_at"] > before["ingested_at"]
+
+    four = {hour: {"wind_speed_10m": -1.0} for hour in hours}
+    session.routes[ARCHIVE] = with_weather(good, 1, four)
+    results = by_source(ingest.run_incremental(engine, clients, sources=("weather",), now=NOW))
+    assert results["weather_archive"].failed  # invalid data is never excused by a fresh archive
+
+
+def test_cli_reports_left_out_rows_per_step_and_exits_0(tmp_path, monkeypatch) -> None:
+    clients, session = make_clients()
+    today = pd.Timestamp.now(tz="UTC").floor("D").tz_localize(None)  # main() uses the real clock
+    days = [f"{today + pd.Timedelta(days=d):%Y-%m-%d}" for d in (-2, 1, 2)]
+    url = f"{FORECAST_BASE}/forecast"
+    good = session.routes[url] = open_meteo_route(f"{days[0]}T00:00", f"{days[2]}T23:00")
+    sent: list[dict] = []
+    monkeypatch.setattr(JobMetrics, "flush", lambda self: sent.append(self._series))
+    monkeypatch.setattr(ingest, "Clients", lambda: clients)
+
+    def run() -> tuple[int, dict[str, float]]:
+        code = ingest.main(["--database-url", f"sqlite:///{(tmp_path / 'cli.db').as_posix()}"])
+        dropped = [s for s in sent[-1] if s["metric"] == "germany_load.ingest.dropped_rows"]
+        return code, {s["tags"][-1]: s["points"][0]["value"] for s in dropped}
+
+    steps = ("smard", "smard_forecast", "weather_archive", "weather_forecast")
+    none = {f"step:{name}": 0.0 for name in steps}
+    assert run() == (0, none)
+    session.routes[url] = with_weather(good, 0, {f"{days[1]}T12:00": {"cloud_cover": 101.0}})
+    assert run() == (0, {**none, "step:weather_forecast": 1.0})
 
 
 # --- CLI ---

@@ -109,8 +109,10 @@ class SmardClient:
     ) -> pd.DataFrame:
         """Return hourly actual load in ``[start, end]`` as ``[timestamp_utc, load_mw]``.
 
-        ``end`` defaults to "now". Null / non-positive values (hours SMARD has not
-        published yet) are dropped. The result is sorted, de-duplicated and UTC.
+        ``end`` defaults to "now". Nulls (hours SMARD has not published yet) are dropped.
+        Every other value is returned as it is, also zero or negative: whether it may be
+        stored is decided in ``src.data.validation``. The result is sorted, de-duplicated
+        and UTC.
         ``policy`` applies to every request (the gap scan uses a short one).
         """
         return self._fetch_series(FILTER_ACTUAL_LOAD, "load_mw", start, end, policy)
@@ -178,7 +180,7 @@ class SmardClient:
             .reset_index(drop=True)
         )
         df = df[(df["timestamp_utc"] >= start_ts) & (df["timestamp_utc"] <= end_ts)]
-        df = df[df[value_col] > 0].reset_index(drop=True)
+        df = df.reset_index(drop=True)
 
         if not df.empty:
             log.info(

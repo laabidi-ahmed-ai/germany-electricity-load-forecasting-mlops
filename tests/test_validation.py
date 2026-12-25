@@ -1,15 +1,22 @@
 """Data-validation tests: row counts, gaps (UTC / DST-safe), duplicates, sane load range,
-and the weather checks (city set, missing values, ranges, forecast freshness)."""
+the weather checks (city set, missing values, ranges, forecast freshness), and the rule that
+leaves single bad rows out."""
 
 from __future__ import annotations
+
+import logging
+import math
 
 import pandas as pd
 import pytest
 
 from src.data.validation import (
     CITY_NAMES,
+    LOAD_MAX_MW,
+    LOAD_MIN_MW,
     WEATHER_RANGES,
     DataValidationError,
+    drop_bad_rows,
     find_gaps,
     validate_load,
     validate_weather,
@@ -70,13 +77,12 @@ def test_mean_outside_sane_range_fails(load_frame) -> None:
         validate_load(load_frame.assign(load_mw=load_frame["load_mw"] * 2))  # ~110 GW
 
 
-def test_few_outlier_rows_only_warn(load_frame) -> None:
+def test_a_single_outlier_row_fails(load_frame) -> None:
+    """Below 1 % of the rows it used to be a warning, and the bad value was stored."""
     df = load_frame.copy()
     df.loc[10, "load_mw"] = 95_000  # a single spike (0.3% of rows)
-    report = validate_load(df)
-    assert report.ok
-    assert report.outlier_rows == 1
-    assert any("outside" in w for w in report.warnings)
+    with pytest.raises(DataValidationError, match=r"^1 rows outside \[20,000, 90,000\] MW$"):
+        validate_load(df)
 
 
 def test_many_outlier_rows_fail(load_frame) -> None:
@@ -237,6 +243,81 @@ def test_range_bounds_are_inclusive() -> None:
     for var, (lo, hi) in WEATHER_RANGES.items():
         df.loc[0, var], df.loc[1, var] = lo, hi
     assert validate_weather(df).ok
+
+
+# --- single bad rows (``drop_bad_rows``) ---
+@pytest.mark.parametrize("n_bad", [1, 3, 4])
+def test_up_to_three_bad_rows_are_left_out(load_frame, caplog, n_bad: int) -> None:
+    df, hours = load_frame.copy(), range(10, 10 + n_bad)
+    df.loc[hours, "load_mw"] = [95_000.0, 5_000.0, 0.0, -5.0][:n_bad]
+    with caplog.at_level(logging.WARNING, logger="src.data.validation"):
+        rest, dropped = drop_bad_rows(df, step="smard")
+
+    outcome = "left out" if n_bad <= 3 else "batch refused"
+    messages = [r.getMessage() for r in caplog.records]
+    assert len(messages) == min(n_bad, 3)  # of a refused batch, only the first three
+    assert messages[0] == (
+        f"smard: bad row 1 of {n_bad}, {outcome}: 2021-03-22 09:00 UTC: "
+        "load_mw = 95000 (allowed 20000 to 90000)"
+    )
+    if n_bad <= 3:
+        assert dropped == n_bad
+        assert validate_load(rest).missing_hours == n_bad  # a hole, no 0 and no NaN
+        assert rest["load_mw"].tolist() == load_frame["load_mw"].drop(hours).tolist()
+    else:
+        assert rest is df and dropped == 0
+        with pytest.raises(DataValidationError, match="4 rows outside"):
+            validate_load(rest)
+
+
+def test_a_batch_of_only_bad_rows_is_refused(load_frame) -> None:
+    df = load_frame.head(2).assign(load_mw=0.0)
+    rest, dropped = drop_bad_rows(df, step="smard")
+    assert rest is df and dropped == 0
+    with pytest.raises(DataValidationError):
+        validate_load(rest)
+
+
+def test_a_missing_value_is_not_a_bad_row(load_frame) -> None:
+    """It stays in the batch, so the check for missing values still sees it."""
+    df = load_frame.copy()
+    df.loc[10, "load_mw"] = float("nan")
+    rest, dropped = drop_bad_rows(df, step="smard")
+    assert rest is df and dropped == 0
+
+
+def test_a_weather_row_with_two_bad_values_counts_once(caplog) -> None:
+    df = weather_frame()
+    df.loc[2:4, "temperature_2m"] = 61.0
+    df.loc[2:4, "shortwave_radiation"] = 1310.5  # six bad values in three rows
+    with caplog.at_level(logging.WARNING, logger="src.data.validation"):
+        rest, dropped = drop_bad_rows(df, step="weather_archive")
+    assert dropped == 3 and len(rest) == len(df) - 3
+    assert validate_weather(rest).ok
+    assert caplog.records[0].getMessage() == (
+        "weather_archive: bad row 1 of 3, left out: 2021-03-01 00:00 UTC, Munich: "
+        "temperature_2m = 61 (allowed -40 to 50), shortwave_radiation = 1310.5 (allowed 0 to 1200)"
+    )
+
+
+@pytest.mark.parametrize("var", ["load_mw", *WEATHER_VARS])
+def test_the_strict_checks_refuse_every_row_the_rule_calls_bad(load_frame, var: str) -> None:
+    """``drop_bad_rows`` hands back more than three bad rows and relies on the strict check to
+    refuse them, so both must draw the line at the same value, one step outside the range."""
+    weather = var != "load_mw"
+    lo, hi = WEATHER_RANGES[var] if weather else (LOAD_MIN_MW, LOAD_MAX_MW)
+    good, check = (weather_frame(), validate_weather) if weather else (load_frame, validate_load)
+
+    at_the_limit = good.copy()
+    at_the_limit.loc[:3, var] = [lo, hi, lo, hi]
+    assert drop_bad_rows(at_the_limit, step="s")[1] == 0 and check(at_the_limit).ok
+    for value in (math.nextafter(lo, -math.inf), math.nextafter(hi, math.inf)):
+        bad = good.copy()
+        bad.loc[:3, var] = value
+        rest, dropped = drop_bad_rows(bad, step="s")
+        assert rest is bad and dropped == 0
+        with pytest.raises(DataValidationError, match=r"^4 .*outside"):
+            check(rest)
 
 
 def test_forecast_rows_must_reach_far_enough() -> None:

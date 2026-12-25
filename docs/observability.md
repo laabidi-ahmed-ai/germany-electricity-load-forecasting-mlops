@@ -19,6 +19,7 @@ and `runner:github` (or `runner:local` from a laptop — filter on `runner:githu
 | `job.failed` | every job | 1 if the run failed (exception or a failed ingest step) |
 | `job.duration_seconds` | every job | run time |
 | `ingest.rows` (tag `step`) | ingest | rows written per step (`smard`, `smard_forecast`, `weather_archive`, `weather_forecast`) |
+| `ingest.dropped_rows` (tag `step`) | ingest | bad rows (a value outside its range) that the step left out of a stored batch; normally 0, at most 3. Every run that reads the same bad row counts it again. With 4 or more, the batch is refused: the step fails and this metric is not sent. The gap scan names its bad rows only in the log (`docs/operations.md`) |
 | `ingest.step_failed` (tag `step`) | ingest | 1 if that step failed |
 | `weather.forecast_fallback` (tag `step:weather_forecast`) | ingest | 1 if the weather forecast came from the fallback host (previous-runs-api.open-meteo.com), 0 if from api.open-meteo.com; sent only when the forecast fetch succeeded (`docs/operations.md`) |
 | `weather.forecast_cover_hours` | ingest | hours from now to the newest stored weather-forecast hour; normally just over 47 to 71 (each fetch stores up to 23:00 UTC two days ahead). A failed forecast fetch is only a warning while the stored forecast reaches the end of tomorrow (Berlin), so this is what shows a forecast that keeps failing |
@@ -146,6 +147,9 @@ trigger fires. They are on the dashboard and in the events table. `retrain.cv_ga
 `retrain.cooldown` and `post_promotion.pending` are sent on every pass as 0 or 1, so a
 monitor added on them later recovers by itself.
 
+`ingest.dropped_rows` gets no monitor either: the rest of the batch is stored, and later
+runs read the hour again.
+
 ## Dashboard
 
 Datadog → **Dashboards → New Dashboard** (name: *Germany load forecasting*). Add these
@@ -164,6 +168,7 @@ widgets (*Add widgets* → type → paste the query in the code editor):
 | On-time forecasts (%) | Timeseries | `min:germany_load.forecast.on_time_pct{runner:github} by {window}` |
 | Drift share | Timeseries | `max:germany_load.drift.share{runner:github}` |
 | Rows ingested per step | Timeseries (bars) | `sum:germany_load.ingest.rows{runner:github} by {step}` |
+| Bad rows left out per step | Timeseries (bars) | `max:germany_load.ingest.dropped_rows{runner:github} by {step}` |
 | Job duration (s) | Timeseries | `max:germany_load.job.duration_seconds{runner:github} by {job}` |
 | Failed jobs | Timeseries (bars) | `sum:germany_load.job.failed{runner:github} by {job}` |
 | Monitor status | Monitor Summary | the monitors above |
