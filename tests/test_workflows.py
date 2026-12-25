@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 from datetime import timedelta
@@ -11,6 +12,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from sqlalchemy.engine import make_url
 
 from config.settings import PROJECT_ROOT
 
@@ -211,6 +213,45 @@ def test_ci_and_docker_install_the_locked_versions() -> None:
     assert lock_copy < lock_install < dockerfile.index("COPY src")
     assert lock_install < dockerfile.index("COPY pyproject.toml")
     assert "pip install --no-deps ." in dockerfile
+
+
+def test_ci_runs_the_migrations_on_postgres_and_accepts_no_skipped_test() -> None:
+    """Production is Postgres, and pytest stays green when it skips the tests that need one."""
+    (job,) = load("ci.yml")["jobs"].values()
+    service = job["services"]["postgres"]
+    # one fixed version of TimescaleDB and of Postgres, never `latest`
+    assert re.fullmatch(r"timescale/timescaledb:\d+\.\d+\.\d+-pg\d+", service["image"])
+    # over TCP: on its socket the image already answers before it restarts
+    assert "pg_isready -h 127.0.0.1" in service["options"]
+
+    step = next(s for s in job["steps"] if "pytest -m integration" in s.get("run", ""))
+    assert "if" not in step and "continue-on-error" not in step
+    url = make_url(step["env"]["TEST_POSTGRES_URL"])
+    assert url.host == "localhost" and service["ports"] == [f"{url.port}:5432"]
+    assert url.password == service["env"]["POSTGRES_PASSWORD"]
+    assert "tests/test_migrations.py --junitxml=" in step["run"]
+    # the step's last command: all tests are in the report and none was skipped, or it fails
+    rule = step["run"].split("grep ", 1)[1]
+    expected = re.search(r"""'skipped="0" tests="(\d+)"'""", rule)
+    assert expected and int(expected[1]) >= 4 and "exit 1" in rule
+
+
+def test_ci_fails_below_90_percent_coverage_and_shows_the_total() -> None:
+    wf = load("ci.yml")
+    step = next(s for s in steps(wf) if 'pytest -m "not integration"' in s.get("run", ""))
+    assert "if" not in step and "continue-on-error" not in step
+    assert "--cov=src --cov=dashboard --cov=config --cov-branch" in step["run"]
+    limit = re.search(r"--cov-fail-under=(\d+)", step["run"])
+    assert limit and int(limit[1]) >= 90
+    assert "--cov-precision=2" in step["run"]  # else 89.5 % is rounded to 90 and passes
+    summary = next(s for s in steps(wf) if "$GITHUB_STEP_SUMMARY" in s.get("run", ""))
+    assert "coverage report --format=total" in summary["run"]
+
+
+def test_ci_can_only_read_the_repository() -> None:
+    wf = load("ci.yml")
+    (job,) = wf["jobs"].values()
+    assert job.get("permissions", wf.get("permissions")) == {"contents": "read"}
 
 
 def test_actions_run_on_node_24() -> None:

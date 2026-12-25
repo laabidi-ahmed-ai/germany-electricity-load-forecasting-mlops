@@ -1,8 +1,11 @@
-"""Alembic migrations and the schema-version check in ``db.init_db`` (temp SQLite files).
+"""Alembic migrations and the schema-version check in ``db.init_db``.
+
+Most tests use temp SQLite files. Those marked ``integration`` need a real Postgres, some of
+them with TimescaleDB: CI starts one and fails if any of them is skipped. Elsewhere they are
+skipped unless ``TEST_POSTGRES_URL`` points to an empty throwaway database.
 
 The live database shares Postgres with MLflow, which keeps its own ``alembic_version``
-and tables there - several tests reproduce that to prove ours never touch them. A
-Postgres run is opt-in: set ``TEST_POSTGRES_URL`` to an empty throwaway database.
+and tables there - several tests reproduce that to prove ours never touch them.
 """
 
 from __future__ import annotations

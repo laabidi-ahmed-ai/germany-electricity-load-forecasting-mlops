@@ -27,7 +27,7 @@ boto3 for a 3 MB file that fits in a table row.
 | `forecast.yml` | daily 05:40 UTC, retries at 07:40 and 09:40, external trigger (GitHub cron as backup) + manual (`force` to re-issue) | incremental ingest → champion (from DB) → forecast for the champion's horizon (currently D+1, tomorrow 00:00–24:00 Berlin; scored only if issued by 12:00 Berlin today) → `load_forecast_model` + its weather inputs | full project |
 | `monitor_retrain.yml` | when `forecast` completes, one pass a day (GitHub cron 08:30 UTC as backup) + manual (`auto` / `check-only` / `force`, `dry_run`) | performance vs actuals & official forecast, Evidently drift, triggers → champion/challenger → promote only if it wins | full project |
 | `bootstrap.yml` | manual, once | backfill 2021-03-01→now → features → train + CV → register & export champion → first forecast → monitoring check | full project |
-| `ci.yml` | push / PR | ruff + pytest (integration tests excluded) | dev extras |
+| `ci.yml` | push / PR | ruff + pytest on SQLite, red below 90 % test coverage; then the migration tests on a temporary Postgres with TimescaleDB. The tests that need the live data services are left out | dev extras |
 
 All jobs fail fast with a clear error if `DATABASE_URL` is missing. The database jobs share
 one setup step (`.github/actions/setup`), and every job runs on a pinned `ubuntu-24.04`
