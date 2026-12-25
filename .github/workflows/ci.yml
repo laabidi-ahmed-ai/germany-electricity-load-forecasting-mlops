@@ -10,6 +10,9 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   test:
     name: lint + test (py${{ matrix.python-version }})
@@ -19,6 +22,22 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.11", "3.12"]
+
+    services:
+      # An empty, temporary database for the migration tests: the same major version as
+      # production, with TimescaleDB, because revision 0002 converts tables that used it.
+      postgres:
+        image: timescale/timescaledb:2.32.3-pg18
+        env:
+          POSTGRES_PASSWORD: throwaway # not a secret: the database ends with the job
+        ports:
+          - "5432:5432"
+        # Over TCP (-h): during its setup the image already answers on its socket, then restarts.
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
 
     steps:
       - name: Check out
@@ -44,4 +63,29 @@ jobs:
           ruff format --check .
 
       - name: Test (pytest)
-        run: pytest -m "not integration"
+        id: test
+        # --cov-precision: without it the total is rounded first, and 89.5 % passes a limit of 90
+        run: >-
+          pytest -m "not integration"
+          --cov=src --cov=dashboard --cov=config --cov-branch
+          --cov-fail-under=90 --cov-precision=2
+
+      - name: Coverage -> job summary
+        # also when a test or the coverage limit failed
+        if: ${{ success() || steps.test.outcome == 'failure' }}
+        run: |
+          total=$(coverage report --format=total --precision=2)
+          echo "Test coverage, lines and branches together: **$total %**" >> "$GITHUB_STEP_SUMMARY"
+
+      # The tests above use SQLite, but production is Postgres. pytest is also green when it
+      # skips a test (no address, no TimescaleDB), so its report must say that all of them ran.
+      - name: Test the migrations on Postgres
+        env:
+          TEST_POSTGRES_URL: postgresql://postgres:throwaway@localhost:5432/postgres
+        run: |
+          report=$(mktemp)
+          pytest -m integration tests/test_migrations.py --junitxml="$report"
+          grep -o 'skipped="0" tests="4"' "$report" || {
+            echo "::error::Expected 4 Postgres tests and none skipped: see pytest's last lines above"
+            exit 1
+          }

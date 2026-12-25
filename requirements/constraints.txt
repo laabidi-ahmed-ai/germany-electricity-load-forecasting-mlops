@@ -73,6 +73,8 @@ contourpy==1.3.3 ; python_full_version < '3.12'
     # via matplotlib
 contourpy==1.4.0 ; python_full_version >= '3.12'
     # via matplotlib
+coverage==7.18.0
+    # via pytest-cov
 cryptography==50.0.2
     # via
     #   evidently
@@ -297,7 +299,9 @@ plotly==5.24.1
     #   germany-electricity-load-forecasting-mlops (pyproject.toml)
     #   evidently
 pluggy==1.7.0
-    # via pytest
+    # via
+    #   pytest
+    #   pytest-cov
 polyfactory==3.5.0
     # via litestar
 prettytable==3.18.0
@@ -350,6 +354,10 @@ pygments==2.21.0
 pyparsing==3.3.3
     # via matplotlib
 pytest==9.2.0
+    # via
+    #   germany-electricity-load-forecasting-mlops (pyproject.toml)
+    #   pytest-cov
+pytest-cov==7.1.0
     # via germany-electricity-load-forecasting-mlops (pyproject.toml)
 python-dateutil==2.9.0.post0
     # via
