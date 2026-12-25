@@ -75,6 +75,16 @@ def test_null_values_are_dropped() -> None:
     assert (df["load_mw"] > 0).all()
 
 
+def test_zero_and_negative_values_are_left_to_the_validation() -> None:
+    """They used to be dropped here, however many there were and without a line in the log."""
+    client, session = make_client()
+    week = session.routes[f"{BASE}/410/DE/410_DE_hour_{DST_WEEK_STARTS_MS[0]}.json"]["series"]
+    week[5][1], week[6][1], week[7][1] = 0, -5, None
+    df = client.fetch_load("2021-03-21", "2021-04-05")
+    assert len(df) == 167 + 168 - 1  # only the null is dropped
+    assert df["load_mw"].iloc[5:7].tolist() == [0.0, -5.0]
+
+
 def test_empty_when_window_has_no_data() -> None:
     client, _ = make_client()
     df = client.fetch_load("2025-01-01", "2025-01-02")

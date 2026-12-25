@@ -42,7 +42,7 @@ from sqlalchemy.engine import Engine
 
 from src.data import db
 from src.data.db import SOURCE_SMARD
-from src.data.validation import DataValidationError, validate_weather
+from src.data.validation import DataValidationError, drop_bad_rows, validate_weather
 from src.data.weather_client import (
     GERMAN_CITIES,
     SOURCE_ARCHIVE,
@@ -200,10 +200,11 @@ def ensure_weather(
     """Fetch, validate and upsert the Open-Meteo forecast unless every target hour already has
     usable weather for every expected city.
 
-    The fetch is validated like the ingest's (city set, missing values, ranges) and must
-    reach the last target hour. Weather never stops a forecast: a failed fetch or an invalid
-    answer is logged, nothing is written, and the forecast goes on with the stored weather
-    (NaN where missing; the model handles NaN) - as before validation existed.
+    The fetch is validated like the ingest's (single bad rows left out, then city set, missing
+    values, ranges) and must reach the last target hour. Weather never stops a forecast: a
+    failed fetch or a refused answer is logged, nothing is written, and the forecast goes on
+    with the stored weather (NaN where missing; the model handles NaN) - as before validation
+    existed.
     """
     cities = [c.name for c in (weather_client.cities if weather_client else GERMAN_CITIES)]
     if not missing_weather(engine, target, cities):
@@ -220,6 +221,7 @@ def ensure_weather(
     )
     try:
         fresh = weather_client.fetch_forecast(past_days=2, forecast_days=max(1, min(days_ahead, 7)))
+        fresh, dropped = drop_bad_rows(fresh, step="weather_forecast")
         validate_weather(fresh, expected_cities=cities, forecast_until=target.max())
     except DataValidationError as err:
         log.warning("weather forecast refused, nothing written; using stored weather: %s", err)
@@ -228,7 +230,7 @@ def ensure_weather(
         log.warning("weather forecast fetch failed; using stored weather: %s", err)
         return
     n = db.upsert_dataframe(engine, db.WeatherHourly, fresh, update_where=db.weather_update_where)
-    log.info("weather forecast refreshed: %d rows upserted", n)
+    log.info("weather forecast refreshed: %d rows upserted, %d bad row(s) left out", n, dropped)
     left = missing_weather(engine, target, cities)
     if left:
         log.warning("%d target (hour, city) pairs still lack usable weather; using NaN", left)
