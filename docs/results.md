@@ -54,7 +54,7 @@ One model, trained once with the live model's training code on data up to 6 Nove
 1. **One year, one model.** Another year could give another number.
 2. **The official forecast is scored as stored today,** not exactly as it stood at its deadline. Its revisions are kept only since 4 November 2026.
 3. **The replayed weather is older than live.** The archive only offers forecasts about a day older than the ones the live job reads.
-4. **The load is corrected load, and that flatters the model.** SMARD publishes a first value for each hour, then replaces the whole month with corrected values about ten weeks after it ends. For 65 % of the backtest hours (up to June 2026) the stored load is the corrected one, also where the model uses it as an input. A live forecast only has the first values.
+4. **The load is corrected load, and that flatters the model.** SMARD publishes a first value for each hour, then replaces the whole month with corrected values about ten weeks after it ends. For 65 % of the backtest hours (up to June 2026) the stored load is the corrected one, also where the model uses it as an input. A live forecast only has the first values. From migration `0004` on, every load value the system reads is kept, first and later ones ([engineering log §15](engineering-log.md#15-every-load-value-kept)).
    - I measured the effect where I have both versions, 1 July to 16 September 2026 (measured weather, checked once on 21 December 2026):
 
      | Load used | Model | Official | Model's error is |

@@ -11,7 +11,7 @@ Three things must survive between runs, and all three live in the cloud Postgres
 
 | What | Where | Why |
 |---|---|---|
-| Data (load, official forecast and its revisions, weather, every model forecast issue with its weather inputs, monitoring events) | our tables (`src/data/db.py`) | idempotent upserts; histories are appended, never overwritten |
+| Data (load and official forecast with their revisions, weather, every model forecast issue with its weather inputs, monitoring events) | our tables (`src/data/db.py`) | idempotent upserts; histories are appended, never overwritten |
 | **The champion model** | `model_artifacts` table: zipped MLflow pyfunc bundle (~3.4 MB) + features / horizon / train window / CV metrics, one row flagged `is_champion` | `registry.promote()` exports it; `registry.load_champion(engine)` loads it. The forecast job, the API and the monitor need **only `DATABASE_URL`**. Rollback = `--promote <old version>`. Old exports are pruned (last 5 kept, champion never). |
 | MLflow lineage (runs, params, metrics, model versions, aliases) | MLflow's own tables in the same Postgres (`MLFLOW_TRACKING_URI` = `DATABASE_URL`) | browse it locally with `mlflow ui --backend-store-uri "<DATABASE_URL>"`. MLflow *artifact files* stay on the runner — they are not needed, the DB export is the serving copy. |
 
@@ -106,10 +106,16 @@ writes.
 - Their weather inputs: 5 cities × 24 h = 120 rows per issue, ~44 k rows a year.
 - Official forecast revisions: ~50 k rows from the first copy, then ~24 a day (each new
   target day) plus any revision.
+- Load revisions: ~51 k rows from the first copy, then at most 24 per run with an ingest
+  step, because SMARD keeps changing the newest 24 hours. With 37 such runs a day (24 December
+  2026), that is at most 888 rows a day, ~325 k a year
+  ([engineering log §15](engineering-log.md#15-every-load-value-kept)). The first copy takes
+  5 MB: in the rehearsal of 26 December 2026, 51,037 rows took 5,064 kB, about 102 bytes a
+  row with its index. After that, at most ~33 MB a year.
 - Model exports: 3.4 MB × ≤5 versions.
 - MLflow tables: small.
 
-Roughly 100–150 MB after a year, comfortably inside the tier.
+Roughly 140–190 MB after a year, comfortably inside the tier.
 `SELECT pg_size_pretty(pg_database_size(current_database()));` shows the real number.
 
 ## Things to know

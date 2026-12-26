@@ -94,9 +94,10 @@ models' ``train_end`` must lie before the first scored hour, or the comparison i
 
 Why both are replayed. ``load_actual`` keeps one value per hour: the hourly re-ingest
 overwrites it in place and re-stamps ``ingested_at``, and SMARD revises recent values. So the
-replay reads today's value of each pre-issue hour, not the value the issue read, and that
-cannot be recovered. On the Neon rehearsal (v3 vs v2, 7 days from 5 Nov 2026) only 103 of
-168 hours of v3's replay matched its stored forecast within 1 MW (largest difference
+replay reads today's value of each pre-issue hour, not the value the issue read. For an issue
+before revision 0004 that value is lost; since then ``load_actual_revision`` keeps it, but the
+replay does not read it yet. On the Neon rehearsal (v3 vs v2, 7 days from 5 Nov 2026) only
+103 of 168 hours of v3's replay matched its stored forecast within 1 MW (largest difference
 2,278 MW): the lag inputs had been revised after the issues. Comparing v3's live forecasts
 with v2's replay would compare two models on different inputs; dropping the hours that
 differ would leave too few. Replaying both on the same rebuilt inputs compares the models
@@ -107,8 +108,9 @@ scored hour, and both models read it.
 Parity is kept as information, not a gate: how many hours the new champion's replay
 reproduces its stored forecast within ``PARITY_TOLERANCE_MW``, the largest difference, and
 the new champion's live MAE next to its replayed MAE on the same hours, so the effect of the
-revisions is visible. An exact replay needs each issue's load inputs stored with the issue,
-like its weather (a migration; docs/engineering-log.md §12).
+revisions is visible. An exact replay would read, for each hour, the newest value in
+``load_actual_revision`` with ``ingested_at`` up to the issue's ``issued_at``
+(docs/engineering-log.md §15).
 
 Report only (reads the database, writes nothing; any two exported versions of one horizon)::
 

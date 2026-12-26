@@ -9,8 +9,8 @@
   ``INSERT ... ON CONFLICT DO UPDATE`` on both dialects.
 * Histories are kept, never overwritten: every model forecast issue
   (``load_forecast_model`` is keyed by ``issued_at`` too), with the per-city weather it
-  used (``load_forecast_model_weather``), and every value the official forecast has had
-  (``load_forecast_official_revision``).
+  used (``load_forecast_model_weather``), and every value the actual load and the official
+  forecast have had (``load_actual_revision``, ``load_forecast_official_revision``).
 * Postgres is the production store (docs/design.md §3); SQLite is the zero-config local
   fallback that the default ``DATABASE_URL`` points at.
 * The schema is versioned with Alembic (``src/data/migrations``). ``init_db`` creates it
@@ -36,6 +36,7 @@ from sqlalchemy import (
     LargeBinary,
     MetaData,
     PrimaryKeyConstraint,
+    Select,
     String,
     Table,
     Text,
@@ -153,6 +154,26 @@ class LoadActual(Base):
     ingested_at: Mapped[datetime] = mapped_column(UTCDateTime, nullable=False)
 
 
+class LoadActualRevision(Base):
+    """Every value the actual load has had: a row per hour each time it is new or changed.
+
+    ``load_actual`` keeps the latest value; this table keeps the history, written by
+    ``store_with_history``. ``ingested_at`` is when the first run that saw the value recorded
+    it - except for the rows migration 0004 seeded: a snapshot of the values held at the
+    upgrade, with ``ingested_at`` = when each row was last written. From that upgrade onward,
+    the value ``load_actual`` held at a time T is the newest one here with ``ingested_at`` up
+    to T. A value counts from its ``ingested_at``, but other jobs see it only after the
+    commit (docs/engineering-log.md §15 says how long that takes).
+    """
+
+    __tablename__ = "load_actual_revision"
+
+    timestamp_utc: Mapped[datetime] = mapped_column(UTCDateTime, primary_key=True)
+    source: Mapped[str] = mapped_column(String(16), primary_key=True)
+    load_mw: Mapped[float] = mapped_column(Float, nullable=False)
+    ingested_at: Mapped[datetime] = mapped_column(UTCDateTime, primary_key=True)
+
+
 class LoadForecastOfficial(Base):
     """Hourly official (grid-operator) day-ahead load forecast - the benchmark."""
 
@@ -168,10 +189,10 @@ class LoadForecastOfficialRevision(Base):
     """Every value the official forecast has had: a row per hour each time it is new or changed.
 
     ``load_forecast_official`` keeps the latest value (the scores use it); this table keeps
-    the history, written by ``store_official_forecast``. ``ingested_at`` is the run that
-    first saw the value - except for the rows migration 0003 seeded: a snapshot of the values
-    held at the upgrade, with ``ingested_at`` = when each row was last written. The history
-    is complete only from that upgrade onward.
+    the history, written by ``store_with_history``. ``ingested_at`` is the run that first
+    saw the value - except for the rows migration 0003 seeded: a snapshot of the values held
+    at the upgrade, with ``ingested_at`` = when each row was last written. The history is
+    complete only from that upgrade onward.
     """
 
     __tablename__ = "load_forecast_official_revision"
@@ -333,7 +354,7 @@ def normalize_database_url(url: str) -> str:
 # MLflow's own migrations keep their revision there when it tracks into the same database.
 SCHEMA_VERSION_TABLE = "alembic_version_app"
 # Every revision, oldest first; tests/test_migrations.py checks it against the scripts.
-SCHEMA_REVISIONS: tuple[str, ...] = ("0001", "0002", "0003")
+SCHEMA_REVISIONS: tuple[str, ...] = ("0001", "0002", "0003", "0004")
 SCHEMA_REVISION = SCHEMA_REVISIONS[-1]
 
 # The version table exactly as Alembic creates it, so ``init_db`` can record the revision of
@@ -519,36 +540,67 @@ def store_issue(engine: Engine, forecast: pd.DataFrame, weather: pd.DataFrame) -
     return len(rows)
 
 
-def store_official_forecast(engine: Engine, df: pd.DataFrame) -> tuple[int, int]:
-    """Upsert official forecast rows and record a revision for every hour new or changed.
+# The tables that keep one value per hour, each with the table of its history and the name of
+# the value column.
+HISTORY: dict[type[Base], tuple[type[Base], str]] = {
+    LoadActual: (LoadActualRevision, "load_mw"),
+    LoadForecastOfficial: (LoadForecastOfficialRevision, "forecast_mw"),
+}
 
-    ``df`` has ``timestamp_utc, source, forecast_mw``. One transaction: read the latest
-    revision of each hour in ``df``'s span, upsert ``load_forecast_official`` as before, and
-    append to ``load_forecast_official_revision`` - with this run's ``ingested_at`` - the
-    hours whose value it has not recorded yet. Returns ``(rows, revisions)``.
+
+def store_with_history(engine: Engine, model: type[Base], df: pd.DataFrame) -> tuple[int, int]:
+    """Upsert ``df`` into ``model``'s table and record every new or changed value in its history.
+
+    ``model`` is a key of ``HISTORY``; ``df`` has ``timestamp_utc``, ``source`` and the value
+    column. One transaction writes both: ``model`` gets the newest value of each hour, and the
+    history a row for each hour whose value is not the latest one it has, however small the
+    change. Returns ``(rows, new or changed hours)``.
+
+    ``model`` is written first because on Postgres that locks its rows: another run that
+    stores the same hours waits, and then reads the history with what this run recorded. The
+    history's ``ingested_at`` is taken only after that wait. Taken before it, the run that
+    stores last could have the older time, and the newest row in the history would not be the
+    value in ``model``.
     """
-    rows = _stamped(LoadForecastOfficial, frame_rows(LoadForecastOfficial, df))
+    history, value = HISTORY[model]
+    rows = frame_rows(model, df)
     if not rows:
         return 0, 0
-    revision = LoadForecastOfficialRevision
     hours = [row["timestamp_utc"] for row in rows]
     with engine.begin() as conn:
-        latest = {
-            (to_utc(ts), source): value
-            for ts, source, value in conn.execute(
-                select(revision.timestamp_utc, revision.source, revision.forecast_mw)
-                .where(revision.timestamp_utc.between(min(hours), max(hours)))
-                .order_by(revision.ingested_at)  # later revisions overwrite earlier ones here
+        _upsert(conn, model, _stamped(model, rows))
+        recorded = {
+            (to_utc(ts), source): latest
+            for ts, source, latest in conn.execute(
+                _latest_recorded(history, value, min(hours), max(hours))
             )
         }
         changed = [
-            {k: row[k] for k in ("timestamp_utc", "source", "forecast_mw", "ingested_at")}
+            row
             for row in rows
-            if latest.get((to_utc(row["timestamp_utc"]), row["source"])) != row["forecast_mw"]
+            if recorded.get((to_utc(row["timestamp_utc"]), row["source"])) != row[value]
         ]
-        _upsert(conn, LoadForecastOfficial, rows)
-        _upsert(conn, revision, changed)
+        _upsert(conn, history, _stamped(history, changed))
     return len(rows), len(changed)
+
+
+def _latest_recorded(history: type[Base], value: str, start: datetime, end: datetime) -> Select:
+    """The latest value in ``history`` of each hour in ``[start, end]``, one row per hour and
+    source: an hour can have dozens of values, so the database picks it, not Python."""
+    newest_first = func.row_number().over(
+        partition_by=(history.timestamp_utc, history.source), order_by=history.ingested_at.desc()
+    )
+    ranked = (
+        select(
+            history.timestamp_utc,
+            history.source,
+            getattr(history, value),
+            newest_first.label("n"),
+        )
+        .where(history.timestamp_utc.between(start, end))
+        .subquery()
+    )
+    return select(ranked.c.timestamp_utc, ranked.c.source, ranked.c[value]).where(ranked.c.n == 1)
 
 
 def weather_update_where(existing: Any, excluded: Any) -> ColumnElement[bool]:
