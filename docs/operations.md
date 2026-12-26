@@ -632,6 +632,14 @@ names the command to run, before writing anything. `build_features`, `train`, `p
   .venv\Scripts\alembic upgrade head
   .venv\Scripts\alembic check
   ```
+- **Copy a local SQLite file before you upgrade it.** SQLite does not undo a failed
+  migration: part of it can stay, and a second try can then stop with `table … already
+  exists`. In that case go back to the copy and start again:
+
+  ```powershell
+  Copy-Item data\load_forecasting.db data\load_forecasting.backup.db   # before the upgrade
+  Copy-Item data\load_forecasting.backup.db data\load_forecasting.db   # only if it failed
+  ```
 - **Stamp the live database (once, before merging the change that introduced migrations).**
   1. Neon SQL editor, read-only: `SELECT table_name FROM information_schema.tables WHERE
      table_schema = 'public' ORDER BY 1;` and `SELECT version_num FROM alembic_version;`
@@ -658,7 +666,7 @@ names the command to run, before writing anything. `build_features`, `train`, `p
 
   Roll back by reverting the merge: the old code ignores `alembic_version_app`. There is
   nothing to downgrade - the baseline `0001` refuses to, because that would drop every table.
-- **A later migration:** `.venv\Scripts\alembic revision --rev-id 0004 -m "<what changes>"`,
+- **A later migration:** `.venv\Scripts\alembic revision --rev-id 0005 -m "<what changes>"`,
   then append the id to `SCHEMA_REVISIONS` in `src/data/db.py` (`tests/test_migrations.py`
   checks they match). Before merging: a Neon backup branch, `alembic upgrade head`, `alembic
   check`. To roll back, `alembic downgrade <previous revision>` first, then revert the code.
@@ -780,6 +788,10 @@ ORDER BY 1, 2;
      `DROP EXTENSION timescaledb;`.
 
 ### Rollback
+
+**Do not use this rollback any more.** Since revision `0004`, its downgrade also deletes the
+load history, and its last step, a backfill, would replace the first values that SMARD
+published, for good.
 
 - **Schema (code problem):** run `.venv\Scripts\alembic downgrade 0001` against `main`
   first. The four indexes come back; the tables stay plain, and the 0001 code does not
@@ -988,6 +1000,10 @@ was pruned, so its horizon is unknown.
 
 ### Rollback
 
+**Do not use this rollback any more.** Since revision `0004`, its downgrade also deletes the
+load history, and its last step, a backfill, would replace the first values that SMARD
+published, for good.
+
 - **What `alembic downgrade 0002` deletes for good:**
   - every forecast issue except the latest per hour and model version;
   - every official revision recorded since the upgrade (the table is dropped);
@@ -1011,6 +1027,216 @@ was pruned, so its horizon is unknown.
 
   Whatever was written to `main` after the backup does not come back: model forecasts,
   monitoring events, and MLflow runs and model versions.
+
+## Keep every load value (0004)
+
+Revision `0004` adds a history of the actual load (engineering log §15). In one transaction, it:
+
+1. locks `load_actual` against writes (reads still work). If the lock cannot be had within
+   30 seconds, it stops and nothing has changed: run it again;
+2. creates `load_actual_revision`, every value the load has had, and fills it with today's
+   `load_actual`, `ingested_at` included. Any row-count difference aborts.
+
+From the deploy on, each ingest adds the hours whose value is new or changed. The first copy
+is a snapshot of the values held at the upgrade: its `ingested_at` is when each row was last
+written, not when the value was first seen. The history is complete only from the upgrade
+onward.
+
+`load_actual` itself does not change, and no job reads the new table yet, apart from the
+ingest that writes it. The dashboard does not read it and does not check the schema version,
+so it keeps working during the deploy.
+
+For every command below, as for 0002 and 0003:
+- connect as the **owner role**, the one the jobs' `DATABASE_URL` uses;
+- use the **non-pooled** connection string;
+- set `DATABASE_URL` for the PowerShell session only.
+
+In this Neon project the production branch is named `production`.
+
+SQL to record before and after (Neon SQL editor, on the branch being migrated):
+
+```sql
+SELECT version_num FROM alembic_version_app;
+SELECT count(*) AS hours, min(timestamp_utc), max(timestamp_utc) FROM load_actual;
+SELECT pg_size_pretty(pg_database_size(current_database()));
+```
+
+After the upgrade only (the table does not exist before):
+
+```sql
+-- Rows in the history. Right after the upgrade: as many as in load_actual.
+SELECT count(*) AS history_rows FROM load_actual_revision;
+
+-- Hours whose newest value in the history is not the value in load_actual. Must be 0.
+SELECT count(*) AS different_hours
+FROM load_actual a
+LEFT JOIN (
+  SELECT timestamp_utc, source, load_mw,
+         row_number() OVER (PARTITION BY timestamp_utc, source ORDER BY ingested_at DESC) AS n
+  FROM load_actual_revision
+) h ON h.timestamp_utc = a.timestamp_utc AND h.source = a.source AND h.n = 1
+WHERE h.load_mw IS DISTINCT FROM a.load_mw;
+
+-- Hours with more than one value. Right after the upgrade: 0.
+SELECT count(*) AS changed_hours, max(n) AS most_values, min(timestamp_utc) AS first_hour,
+       max(timestamp_utc) AS last_hour, max(difference_mw) AS largest_difference_mw
+FROM (
+  SELECT timestamp_utc, count(*) AS n, max(load_mw) - min(load_mw) AS difference_mw
+  FROM load_actual_revision GROUP BY timestamp_utc, source HAVING count(*) > 1
+) t;
+
+-- The size of the new table with its index.
+SELECT pg_size_pretty(pg_total_relation_size('load_actual_revision'));
+
+-- Can the dashboard's role read it? Must be true.
+SELECT has_table_privilege('dashboard_ro', 'load_actual_revision', 'SELECT');
+```
+
+### Rehearsal (on a copy of production)
+
+1. Neon → *Branches* → *Create branch* `rehearse-0004` from `production` (current data).
+2. On `rehearse-0004`, run the first part of the SQL. Note the hours and the size.
+3. In PowerShell, from the repository root:
+
+   ```powershell
+   $env:DATABASE_URL = "<rehearse-0004: owner role, non-pooled>"
+   ([uri]$env:DATABASE_URL).Host      # the host Neon shows for rehearse-0004, not production's
+   .venv\Scripts\alembic current      # 0003
+   $start = Get-Date
+   .venv\Scripts\alembic upgrade head
+   "upgrade took {0:n1} s" -f ((Get-Date) - $start).TotalSeconds
+   .venv\Scripts\alembic current      # 0004 (head)
+   .venv\Scripts\alembic check        # No new upgrade operations detected.
+   ```
+
+   The upgrade logs the rows it copied into `load_actual_revision`. Note the rows and the
+   duration.
+4. Run the SQL again, both parts. `load_actual` has the same hours as in step 2, and the
+   history has one row for each of them. `different_hours` and `changed_hours` are 0, and the
+   last query returns `true` (if not: step 7 of the production runbook). Note the size of the
+   new table.
+5. **Two real ingests** on the branch, one right after the other. They call SMARD and
+   Open-Meteo, and write only to the branch:
+
+   ```powershell
+   .venv\Scripts\python -m src.data.ingest
+   .venv\Scripts\python -m src.data.ingest
+   ```
+
+   Both must end green. The summary line of `smard` says how many hours were new or changed.
+   In the first run, these are the hours that SMARD published or changed since production's
+   last ingest. In the second run it is 0, unless SMARD published something in between. Note
+   both numbers.
+6. Run the second part of the SQL again. `different_hours` is still 0, and `history_rows` has
+   grown by the two numbers of step 5. Note `changed_hours` and `largest_difference_mw`: those
+   are the hours that SMARD changed.
+7. Rehearse the rollback, then upgrade again:
+
+   ```powershell
+   .venv\Scripts\alembic downgrade 0003
+   .venv\Scripts\alembic upgrade head
+   .venv\Scripts\alembic check
+   Remove-Item Env:DATABASE_URL
+   ```
+
+   Run both parts of the SQL. `load_actual` has kept its newest values. The history is a new
+   copy of them, and `changed_hours` is 0: the older values recorded in step 5 are gone. This
+   is what a downgrade deletes for good (see Rollback).
+8. Record the numbers in the engineering log, §15, then delete the `rehearse-0004` branch.
+
+### Production
+
+1. **Before the window starts:** the pull request is open and CI is green, so the merge is
+   one click.
+2. **When:** start right after the hourly `ingest` run of :20 is green, and merge before the
+   next one. Not between 05:30 and 10:00 UTC, when the forecast and monitor-retrain run.
+3. Neon → *Branches* → *Create branch* `backup-before-0004` from `production` (current data).
+4. Run the first part of the SQL on `production` and note the results.
+5. **Right before the upgrade, check that no job is running.** Actions: no run of `ingest`,
+   `forecast`, `monitor-retrain` or `bootstrap` is *in progress* or *queued*. If there is
+   one, wait until it has finished and look again. A job that checked the schema version
+   before the upgrade would afterwards write `load_actual` without the history. GitHub's own
+   backup runs can start at any minute, so go on with step 6 at once.
+6. In PowerShell:
+
+   ```powershell
+   $env:DATABASE_URL = "<production: owner role, non-pooled>"
+   ([uri]$env:DATABASE_URL).Host      # production's host, not the one of backup-before-0004
+   .venv\Scripts\alembic current      # 0003
+   (Get-Date).ToUniversalTime().ToString("yyyy-MM-dd HH:mm:ss 'UTC'")   # the restore point: write it down
+   .venv\Scripts\alembic upgrade head
+   .venv\Scripts\alembic current      # 0004 (head)
+   .venv\Scripts\alembic check        # No new upgrade operations detected.
+   Remove-Item Env:DATABASE_URL
+   ```
+
+7. Run the SQL again, both parts: the same hours in `load_actual`, one row for each of them in
+   the history, `different_hours` and `changed_hours` 0. The last query returns `true`,
+   because the default privileges set with 0003 cover tables created later. If it returns
+   `false`, run this as the owner role, then the query again:
+
+   ```sql
+   GRANT SELECT ON load_actual_revision TO dashboard_ro;
+   ```
+
+   If `different_hours` is not 0, a job on the old code wrote `load_actual` after the
+   upgrade. Do **not** downgrade: the history still has the older values of these hours, and
+   a downgrade would delete them for good. Go on with step 8. The ingest of step 9 records
+   the new values, and then `different_hours` must be 0.
+
+8. **Merge.** Until then, a job on the old code stops with `SchemaError` (revision 0004 is
+   unknown to it) and writes nothing.
+9. Actions → *ingest* → *Run workflow*, mode **incremental**. Check that it is green and that
+   its `smard` line ends with `new/changed hours`. Then run the second part of the SQL again:
+   `different_hours` must be 0. Check that the dashboard loads. It needs no reboot, because
+   `dashboard/` does not change; if it shows an error, reboot it all the same (*Routine
+   procedures*).
+10. One day later, count the rows that were added, with the restore point of step 6:
+
+    ```sql
+    SELECT count(*) AS new_rows, count(DISTINCT ingested_at) AS runs_with_new_rows,
+           count(*) FILTER (WHERE n > 1) AS changed_values,
+           max(ingested_at - timestamp_utc) FILTER (WHERE n > 1) AS max_age
+    FROM (
+      SELECT timestamp_utc, ingested_at,
+             row_number() OVER (PARTITION BY timestamp_utc, source ORDER BY ingested_at) AS n
+      FROM load_actual_revision
+    ) h
+    WHERE ingested_at > '<restore point>';
+    ```
+
+    `new_rows` is the growth of one day. Expect at most about 890: 37 runs a day with an
+    ingest step, with up to 24 rows each (engineering log §15). `changed_values` counts only
+    rows whose hour already had a value, and `max_age` is the greatest age at which such an
+    hour still changed. An hour that is stored for the first time counts in neither. Record
+    the numbers in the engineering log, §15, and check that `different_hours` is still 0.
+11. After a day of green jobs, delete the `backup-before-0004` branch.
+
+### Rollback
+
+- **What `alembic downgrade 0003` deletes for good:** the whole history table. With it go
+  every value that SMARD has replaced since the upgrade, and the times at which the values
+  were read. `load_actual` keeps only the newest value of each hour, and no later upgrade
+  brings the others back. A downgrade is therefore only for a code problem right after the
+  deploy. Later on, prefer a forward fix.
+- **Code problem, right after the deploy:** first run `.venv\Scripts\alembic downgrade 0003`
+  against `production`, while your working copy still has revision 0004. Then revert the merge
+  and push. Do the two back to back, outside 05:30–10:00 UTC. In between, jobs on the new code
+  stop with `SchemaError` and write nothing. The dashboard keeps working.
+- **Data problem, within 6 hours of the restore point:** use Neon's instant restore to
+  restore `production` to the noted UTC time. Data, schema version and tables return to their
+  state at that time. Then revert the merge and push. The next ingest fetches the hours stored
+  since then again.
+- **Data problem, later than that:**
+  1. Revert the merge and push: `backup-before-0004` is at revision 0003.
+  2. Point the `DATABASE_URL` secrets at `backup-before-0004`: the GitHub secret with the
+     owner role, the Streamlit secret with `dashboard_ro`.
+  3. Actions → *ingest* → *Run workflow* → mode **incremental**. It fetches every hour since
+     the backup. Do **not** use **backfill**: at revision 0003 it overwrites the first values
+     that SMARD published, without keeping them.
+
+  Whatever was written to `production` after the backup does not come back: model forecasts,
+  monitoring events, MLflow runs and model versions, and the older load values recorded since.
 
 ## Dependencies: adding and upgrading packages
 

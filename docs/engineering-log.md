@@ -18,6 +18,7 @@ What broke, or turned out to be wrong, after the system went live, with the root
 | [12](#12-the-promotion-policy-a-cv-gate-a-cooldown-and-a-check-on-the-live-record) | The promotion policy | Two gates, a cooldown and an automatic rollback |
 | [13](#13-the-api-follows-champion-changes) | The API follows champion changes | No restart needed; `/health` says when data is stale |
 | [14](#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings) | Data quality | Weather checks, a daily gap scan, provider errors as warnings, single bad values left out |
+| [15](#15-every-load-value-kept) | Every load value kept | Migration `0004`; a value that SMARD replaces later is no longer lost |
 
 The system went live on 17 September 2026. Some problems only show up when a system runs unattended for weeks, so the approach was: **observe first, measure, then fix** — as long as a problem could not corrupt data. The ingest jobs are incremental and idempotent (each re-reads an overlap window before the last stored hour — 48 h of load, 7 days of archived weather — and upserts), so a re-run does not duplicate rows and a late or failed run mostly delays data: gaps inside the overlap window are repaired on the next run, and older holes by a daily gap scan (§14). Training, `bootstrap` and retrain runs are not idempotent: each one creates a new model version. That made it safe to leave the system alone and collect real evidence before changing anything.
 
@@ -281,7 +282,7 @@ Four limits remain:
   3. Weather comes only from the issue's own stored rows, never from `weather_hourly`, where the archive has since replaced the forecasts.
   4. Both models' training windows must end before the first scored hour, or the comparison is refused.
   5. The actuals of the scored hours are used for scoring only.
-- **Why the live forecasts are not compared, and parity is not a gate.** `load_actual` keeps one value per hour. The hourly re-ingest overwrites it in place, without keeping the old value, and stamps `ingested_at` again. SMARD revises recent values. So the replay reads today's value of each load lag, not the value the issue read, and the value the issue read cannot be recovered.
+- **Why the live forecasts are not compared, and parity is not a gate.** `load_actual` keeps one value per hour. The hourly re-ingest overwrites it in place and stamps `ingested_at` again, and SMARD revises recent values. So the replay reads today's value of each load lag, not the value the issue read. Before revision `0004` the older value was not kept, so for those issues it cannot be recovered. Since then it can be rebuilt (§15), but the replay does not do that yet.
   - **What the rehearsal found.** The first version of the check compared the new champion's *live* forecasts with the previous champion's replay. It required the new champion's replay to match its stored forecast within 1 MW ("parity"), and there was no verdict if more than 10 % of the hours did not match. On the Neon rehearsal (record below), comparing v3 with v2 over the 7 complete target days of the issues from 5 to 11 Nov 2026, only 103 of 168 hours matched. The largest difference was 2,278 MW, so the result was `inconclusive`. Hours that did not match, per issue: 5 Nov 4, 6 Nov 16 (largest 2,278 MW), 7 Nov 15 (2,242 MW), 8 Nov 6, 9 Nov 10, 10 Nov 13 (1,770 MW), 11 Nov 1 (6.8 MW). The two later issues, outside the 7 days, had 2 each (the 13 Nov issue had 15 of its hours scored so far). The mismatches were spread over the hours of the day, mostly 06–14 UTC. No hour lacked its stored weather or a load lag, and `load_actual` had no gaps. The lags, about 2 days old at each issue, had been revised after it. On the 103 matching hours, v3 had an MAE of 1,194 MW, v2 1,144 MW and the official forecast 2,814 MW (−4.4 % for v3).
   - **So parity cannot be a gate.** Comparing live forecasts with a replay compares two models on different inputs. Dropping the hours that do not match left 61 % of them here, and the hours left are the ones SMARD happened not to revise.
   - **What is compared instead.** Both champions are replayed from the same rebuilt inputs, on the new champion's scored hours, with the same selection of hours and the same 90 % full-day rule. Only hours that cannot be rebuilt are left out: no weather stored with the issue, or a load lag missing. If more than 10 % of the hours are left out, there is no verdict.
@@ -338,7 +339,7 @@ The margin stays at 5 %. A false rollback is cheap: it keeps a champion that alr
 - Between a promotion and its verdict, about 9 days, a clearly broken champion is not rolled back automatically. The error trigger and its Datadog monitor tell a human, and the manual rollback is one command ([operations.md](operations.md)).
 - The verdict judges the two models on today's values of the load lags. It does not judge the forecasts the new champion actually served. When SMARD revises those lags, the two can differ: by up to 2,278 MW in one hour in the rehearsal above. The report shows by how much.
 - **Only promotions whose window has stored weather.** Issues before 5 Nov 2026 stored no weather (revision `0003`, §9) and cannot be replayed. A promotion can be checked only if its whole check window, the issues after it, has stored weather. Every automatic promotion from 5 Nov 2026 on meets that. A window that reached earlier issues would lose each such issue's day and close as `inconclusive` once more than 10 % of the hours are left out. This is why the rehearsal moves v3's promotion time to 5 Nov ([operations.md](operations.md), step 5).
-- **To do: store each issue's load inputs**, as each issue's weather is stored (§9), so that a later replay reads exactly what the issue read and the live forecasts can be judged directly. This needs a migration.
+- **To do: replay each issue with the load it read**, as it already is with the weather it read (§9). Then the live forecasts can be judged directly. Since revision `0004` this needs no new table: for each hour, it is the newest value in `load_actual_revision` with `ingested_at` up to the issue's `issued_at` (§15). The replay still reads `load_actual`.
 
 **Where to see it.**
 - The `monitoring_events` table and the dashboard's retraining timeline: `cooldown`, `kept`, `kept (dry-run)` on a pass; `confirmed`, `rolled_back`, `inconclusive` as events of their own kind, `post_promotion`. The new kind and decisions are free text that fits the existing columns, so there was no schema change.
@@ -409,3 +410,40 @@ The margin stays at 5 %. A false rollback is cheap: it keeps a champion that alr
 - A provider hole stays a hole. Only re-fetching can fill it, and the scan keeps trying.
 - A forecast fetch that keeps failing shows only as warnings for up to about two days, until the stored forecast no longer reaches the end of tomorrow. `weather.forecast_cover_hours` and monitor 9 show it earlier.
 - "Daily" is best effort. The scan runs in any ingest run that starts in the 02:00 UTC hour. A day without one (a missed trigger, or a run queued past 03:00) skips the scan, and the next day's scan catches up. Two runs in that hour (the external trigger and the backup cron) both scan. The second finds nothing new or retries the same holes. Re-fetches are idempotent upserts and each scan is bounded, so this costs only a few requests.
+
+## 15. Every load value kept
+
+**The problem.** SMARD changes its load values after it has published them, in two ways:
+- **The newest hours, within about a day.** SMARD was read twice on 25 December 2026, at 11:48 and at 17:34 UTC. In between, 23 of the newest 24 hours had changed, by up to 151 MW. No older hour since mid-September had. Most single changes are small, but there are many: in five readings between 17:53 and 18:44 UTC that evening, 17 or 18 of the 18 hours since midnight in Berlin had new values three times out of four, by at most 17 MW.
+- **Whole months, about ten weeks after they end** (§11, limit 4). On 25 December 2026, every hour from 1 July to 17 September differed from a copy made on 17 September, by 1,170 to 1,400 MW on average per month. October was not replaced yet.
+
+`load_actual` has one value per hour, and each new value overwrote the old one. So nobody could tell later which load a forecast had read (§12). And production had the only complete copy of the first values since July 2026: a single backfill would have replaced them.
+
+**The fix (revision `0004`).** A new table, `load_actual_revision`, keeps every value that was read, with the time. The official forecast has had such a history since revision `0003` (§9), and both now go through the same function:
+- One transaction writes both tables. `load_actual` gets the newest value. The history gets a row for each hour whose value is new or differs from the last one recorded, however little.
+- The hourly run, a backfill and the daily gap scan all store the load this way.
+- The history started as a copy of `load_actual`. As in §9, that copy is a snapshot: its times say when each row was last written, not when the value was first seen. The history is complete only from the upgrade onward.
+
+**What can be rebuilt now.** The load that a forecast read is, for each hour, the newest value with `ingested_at` up to the forecast's `issued_at`. Two small gaps remain:
+- The forecast reads the load shortly before it sets `issued_at` (seconds, or minutes if it first has to fetch missing weather). A value that another job stores in between would count as read.
+- A value counts from its `ingested_at`, but other jobs see it only after the commit. On a local SQLite file, that was 5 ms later for an hourly run and 5.8 s later for a full backfill (51,000 hours, measured on 25 December 2026). Over the network to Neon it takes longer; that is not measured. A forecast that reads the load in that moment still gets the older value, but the newer one would count as read.
+
+**What is not done yet.**
+- The late corrections are not read. A normal run re-reads only the last 48 hours of load, so a month that SMARD replaces later keeps its first values, in both tables.
+- The replay after a promotion (§12) does not use the history. It still reads the values stored today.
+
+**Size.** Every run with an ingest step can add up to 24 rows, one for each of the newest 24 hours. On 24 December 2026 there were 37 such runs: 28 of `ingest`, 4 of `forecast` and 5 of `monitor-retrain`. That makes at most 888 rows a day and about 325,000 a year. In the rehearsal below, a row took about 102 bytes with its index, so the table grows by at most about 33 MB a year.
+
+The migration was rehearsed on a Neon branch on 26 December 2026, with two real ingests one right after the other. Runbook: [operations.md](operations.md) (*Keep every load value*).
+
+| Rehearsal (`rehearse-0004`) | |
+|---|---|
+| Upgrade duration | 12.5 s |
+| Rows copied (= `load_actual`) | 51,037 hours, 2021-03-01 00:00 to 2026-12-26 12:00 UTC |
+| New table with its index | 5,064 kB, about 102 bytes a row |
+| First real ingest on the branch, 14:43 UTC (production's last one: 14:20): hours new or changed | 15: 1 new, and all 14 earlier hours since midnight in Berlin changed, by at most 12.25 MW |
+| Second real ingest, 16 seconds later | 0 |
+| Hours whose newest value in the history is not the one in `load_actual` | 0 after the upgrade, 0 after both ingests |
+| Downgrade → upgrade: rows in the history | 51,052 → 51,038 (the 14 older values are gone) → `alembic check` clean |
+| Dashboard role can read the new table | yes, without a `GRANT` |
+| Database size before the upgrade / at the end | 87 MB / 92 MB |

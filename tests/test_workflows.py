@@ -233,7 +233,7 @@ def test_ci_runs_the_migrations_on_postgres_and_accepts_no_skipped_test() -> Non
     # the step's last command: all tests are in the report and none was skipped, or it fails
     rule = step["run"].split("grep ", 1)[1]
     expected = re.search(r"""'skipped="0" tests="(\d+)"'""", rule)
-    assert expected and int(expected[1]) >= 4 and "exit 1" in rule
+    assert expected and int(expected[1]) >= 6 and "exit 1" in rule
 
 
 def test_ci_fails_below_90_percent_coverage_and_shows_the_total() -> None:

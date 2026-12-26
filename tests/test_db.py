@@ -13,6 +13,10 @@ import pytest
 from sqlalchemy import select
 
 from src.data import db
+from tests.conftest import (
+    check_the_run_that_stores_last_is_the_newest,
+    check_two_runs_record_a_value_once,
+)
 
 
 def _rows(df: pd.DataFrame, source: str = "smard") -> pd.DataFrame:
@@ -49,6 +53,37 @@ def test_sources_are_independent_keys(engine, load_frame) -> None:
     db.upsert_dataframe(engine, db.LoadActual, _rows(load_frame, "other"))
     assert db.count_rows(engine, db.LoadActual) == 2 * len(load_frame)
     assert db.count_rows(engine, db.LoadActual, source="smard") == len(load_frame)
+
+
+def test_only_the_latest_recorded_value_of_each_hour_is_read(engine) -> None:
+    """An hour can have dozens of values: the database returns one row per hour and source."""
+    hours = pd.date_range("2026-12-24", periods=48, freq="h", tz="UTC")
+    for run, load_mw in enumerate([50_000.0, 52_000.0, 51_000.0]):
+        read_at = pd.Timestamp("2026-12-26T00:20Z") + pd.Timedelta(hours=run)
+        for source, extra in (("smard", 0.0), ("other", 5_000.0)):
+            frame = pd.DataFrame({"timestamp_utc": hours, "load_mw": load_mw + extra})
+            frame = frame.assign(source=source, ingested_at=read_at)
+            assert db.store_with_history(engine, db.LoadActual, frame) == (48, 48)
+    assert db.store_with_history(engine, db.LoadActual, frame.head(0)) == (0, 0)
+    assert db.count_rows(engine, db.LoadActualRevision) == 3 * 2 * 48
+
+    query = db._latest_recorded(db.LoadActualRevision, "load_mw", hours[0], hours[-2])
+    with engine.connect() as conn:
+        rows = conn.execute(query).all()
+    assert len(rows) == 2 * 47  # up to the last hour asked for
+    assert {(source, load_mw) for _, source, load_mw in rows} == {
+        ("smard", 51_000.0),
+        ("other", 56_000.0),
+    }
+
+
+def test_two_runs_at_the_same_time_record_a_value_once(engine, load_frame) -> None:
+    """The refresh of the forecast job can overlap the hourly ingest."""
+    check_two_runs_record_a_value_once(engine, _rows(load_frame))
+
+
+def test_a_run_that_waited_for_another_is_the_newest_in_the_history(engine, load_frame) -> None:
+    check_the_run_that_stores_last_is_the_newest(engine, _rows(load_frame))
 
 
 def test_timestamps_round_trip_as_utc_across_dst(engine, load_frame) -> None:

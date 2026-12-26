@@ -107,6 +107,8 @@ Every arrow is a scheduled job or an API call, and every part runs on a free tie
 
 **Period.** From 1 March 2021. The pandemic before that is left out because its demand patterns are not representative.
 
+**Values that change.** SMARD changes a load value after publishing it: the newest hours within about a day, and whole months about ten weeks after they end. `load_actual` holds the newest value the system has read. Since migration `0004`, `load_actual_revision` keeps every value it has read, with the time, as `load_forecast_official_revision` does for the official forecast since `0003`. The late monthly corrections are not read yet ([engineering log §15](engineering-log.md#15-every-load-value-kept)).
+
 **Checks.** Every batch is validated before it is stored: up to 3 rows with a value outside its plausible range are left out and the rest is stored, while 4 or more refuse the whole batch. A daily scan repairs old gaps ([engineering log §14](engineering-log.md#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings)).
 
 ## 5. Model
