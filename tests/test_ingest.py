@@ -4,11 +4,13 @@ archive- and forecast-failure rules, the gap scan and the rule for single bad ro
 from __future__ import annotations
 
 import logging
+import time
+from typing import NamedTuple
 
 import numpy as np
 import pandas as pd
 import pytest
-from sqlalchemy import delete, update
+from sqlalchemy import delete, text, update
 from sqlalchemy.exc import OperationalError
 
 from src.data import db, ingest
@@ -151,7 +153,8 @@ def test_incremental_fetches_only_new_hours_without_duplicates(engine) -> None:
     assert results["weather_forecast"].status == "ok"
     assert db.count_rows(engine, db.LoadForecastOfficial, source="smard") == 335
     # the 48 h overlap re-read unchanged values: one revision per hour, no duplicates
-    assert db.count_rows(engine, db.LoadForecastOfficialRevision, source="smard") == 335
+    for history in (db.LoadActualRevision, db.LoadForecastOfficialRevision):
+        assert db.count_rows(engine, history, source="smard") == 335
 
     # No duplicates, everything contiguous in UTC.
     load = db.read_load(engine)
@@ -797,35 +800,135 @@ def test_a_six_day_window_needs_at_most_two_smard_week_files() -> None:
         assert 1 + len(files) <= ingest.SMARD_REQUESTS_PER_WINDOW
 
 
-# --- official forecast revisions ---
-def test_official_revisions_are_recorded_only_for_new_or_changed_values(engine) -> None:
+# --- every value of the load and of the official forecast is kept ---
+class Series(NamedTuple):
+    """A SMARD series: its ingest step, its filter id and where its values are stored."""
+
+    step: str
+    filter_id: int
+    table: type[db.Base]
+    history: type[db.Base]
+    value: str
+
+
+LOAD = Series("smard", 410, db.LoadActual, db.LoadActualRevision, "load_mw")
+OFFICIAL = Series(
+    "smard_forecast",
+    411,
+    db.LoadForecastOfficial,
+    db.LoadForecastOfficialRevision,
+    "forecast_mw",
+)
+both_series = pytest.mark.parametrize("series", [LOAD, OFFICIAL], ids=["load", "official"])
+
+
+def values_of(engine, series: Series, hour: pd.Timestamp) -> tuple[list[float], list[float]]:
+    """The value of one hour, and every value its history has for it, oldest first."""
+    now = db.read_table(engine, series.table, start=hour, end=hour)
+    history = db.read_table(engine, series.history, start=hour, end=hour)
+    return now[series.value].tolist(), history.sort_values("ingested_at")[series.value].tolist()
+
+
+def run_smard(engine, clients: ingest.Clients) -> dict[str, ingest.IngestResult]:
+    """One incremental run of SMARD's two steps. It first waits until the clock has moved on
+    (on Windows, a tick can take 16 ms), so no two runs share an ``ingested_at``."""
+    time.sleep(0.02)
+    return by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
+
+
+@both_series
+def test_revisions_are_recorded_only_for_new_or_changed_values(engine, series: Series) -> None:
     span = {"start": "2021-03-21", "end": "2021-04-05", "sources": ("smard",)}
     first_week = {DST_WEEK_STARTS_MS[0]: 167}
     clients, _ = make_clients(weeks=first_week)
     results = by_source(ingest.run_backfill(engine, clients, **span))
-    assert results["smard_forecast"].message == "167 new/changed hours"
-    assert db.count_rows(engine, db.LoadForecastOfficialRevision) == 167
+    assert results[series.step].message == "167 new/changed hours"
+    assert db.count_rows(engine, series.history) == 167
 
     results = by_source(ingest.run_backfill(engine, clients, **span))  # the same values again
-    assert results["smard_forecast"].message == "0 new/changed hours"
-    assert db.count_rows(engine, db.LoadForecastOfficialRevision) == 167
+    assert results[series.step].message == "0 new/changed hours"
+    assert db.count_rows(engine, series.history) == 167
 
     # SMARD revises one hour of week 1 and publishes week 2.
-    routes = smard_routes(SMARD_BASE, "DE")
-    series = routes[f"{SMARD_BASE}/411/DE/411_DE_hour_{DST_WEEK_STARTS_MS[0]}.json"]["series"]
-    ts_ms, old = series[10]
-    series[10] = [ts_ms, old + 500.0]
-    clients2, _ = make_clients(smard_routes_override=routes)
+    clients2, session2 = make_clients()
+    hour = pd.Timestamp("2021-03-22T09:00Z")
+    ((old,), _) = values_of(engine, series, hour)
+    set_smard(session2, series.filter_id, {hour: old + 500.0})
     results = by_source(ingest.run_backfill(engine, clients2, **span))
-    assert results["smard_forecast"].message == "169 new/changed hours"  # 168 new + 1 changed
+    assert results[series.step].message == "169 new/changed hours"  # 168 new + 1 changed
+    assert db.count_rows(engine, series.history) == 167 + 168 + 1
+    # the forecasts and the scores use the latest value; the earlier one is kept
+    assert values_of(engine, series, hour) == ([old + 500.0], [old, old + 500.0])
 
-    revisions = db.read_table(engine, db.LoadForecastOfficialRevision)
-    assert len(revisions) == 167 + 168 + 1
-    hour = pd.Timestamp(ts_ms, unit="ms", tz="UTC")
-    history = revisions[revisions["timestamp_utc"] == hour].sort_values("ingested_at")
-    assert list(history["forecast_mw"]) == [old, old + 500.0]  # the earlier value is kept
-    latest = db.read_table(engine, db.LoadForecastOfficial, start=hour, end=hour)
-    assert latest["forecast_mw"].tolist() == [old + 500.0]  # the scores use the latest value
+
+@both_series
+def test_a_value_that_goes_back_is_recorded_again(engine, series: Series) -> None:
+    """A new value is compared with the latest one recorded, not with any earlier one."""
+    clients, session = make_clients()
+    hour = pd.Timestamp("2021-04-04T10:00Z")
+    a, b = 60_000.0, 60_000.01  # also the smallest change counts
+    for value, recorded in ((a, [a]), (a, [a]), (b, [a, b]), (a, [a, b, a]), (a, [a, b, a])):
+        set_smard(session, series.filter_id, {hour: value})
+        run_smard(engine, clients)
+        assert values_of(engine, series, hour) == ([value], recorded)
+
+
+def test_an_error_in_the_history_leaves_the_load_unchanged(engine) -> None:
+    clients, session = make_clients()
+    run_smard(engine, clients)
+    before = [db.read_table(engine, table) for table in (LOAD.table, LOAD.history)]
+    hour = pd.Timestamp("2021-04-04T10:00Z")
+    set_smard(session, 410, {hour: 60_123.0})
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TRIGGER disk_full BEFORE INSERT ON load_actual_revision "
+                "BEGIN SELECT RAISE(ABORT, 'disk full'); END"
+            )
+        )
+    results = run_smard(engine, clients)
+    assert results["smard"].failed and results["smard"].error_kind == ingest.ERROR_OTHER
+    assert "disk full" in results["smard"].message
+    assert results["smard_forecast"].status == "ok"  # one step does not block the other
+    for table, rows in zip((LOAD.table, LOAD.history), before, strict=True):
+        pd.testing.assert_frame_equal(db.read_table(engine, table), rows)
+
+    with engine.begin() as conn:
+        conn.execute(text("DROP TRIGGER disk_full"))
+    run_smard(engine, clients)  # the next run stores the change in both tables
+    now, history = values_of(engine, LOAD, hour)
+    assert now == [60_123.0] and len(history) == 2
+
+
+def test_the_gap_scan_writes_the_load_history_too(engine) -> None:
+    clients, _ = backfilled(engine)
+    for table in (LOAD.table, LOAD.history):
+        drop_hours(engine, table, OLD_HOLE)
+    ingest.run_gap_scan(engine, clients, sources=("smard",))
+    history = db.read_table(engine, LOAD.history)
+    assert set(OLD_HOLE) <= set(history["timestamp_utc"])
+    assert len(history) == 335  # the hours around the hole were read again, but not recorded
+
+
+def test_the_load_of_any_moment_can_be_rebuilt_from_its_history(engine) -> None:
+    """For a time T: per hour, the newest value recorded up to T is what ``load_actual`` held
+    at T. That is what a forecast issued at T had read."""
+    clients, session = make_clients(weeks={DST_WEEK_STARTS_MS[0]: 167})
+    hours = pd.date_range("2021-03-27T00:00Z", "2021-03-28T21:00Z", freq="h")
+    held = []
+    for run in range(4):  # each run changes every third hour
+        if run == 3:  # SMARD adds the second week, and other hours go back to their first value
+            clients, session = make_clients()
+        set_smard(session, 410, dict.fromkeys(hours[run % 3 :: 3], 60_000.0 + run))
+        assert not run_smard(engine, clients)["smard"].message.startswith("0 ")
+        held.append((pd.Timestamp.now(tz="UTC"), db.read_load(engine)))
+
+    history = db.read_table(engine, db.LoadActualRevision).sort_values("ingested_at")
+    assert history.groupby("timestamp_utc").size().max() == 3
+    for at, load in held:
+        known = history[history["ingested_at"] <= at]
+        rebuilt = known.groupby("timestamp_utc")["load_mw"].last().reset_index()
+        pd.testing.assert_frame_equal(rebuilt, load)
 
 
 # --- single bad rows are left out ---
@@ -878,7 +981,8 @@ def test_up_to_three_bad_load_hours_are_left_out_of_48(engine, caplog, bad) -> N
         smard = by_source(ingest.run_backfill(engine, clients, **SMARD_SPAN))["smard"]
 
     assert smard.status == "warning" and not smard.failed
-    assert smard.message == ("1 bad row left out" if len(bad) == 1 else "3 bad rows left out")
+    left_out = "1 bad row left out" if len(bad) == 1 else "3 bad rows left out"
+    assert smard.message == f"{left_out}; {48 - len(bad)} new/changed hours"
     assert smard.gauges == {"ingest.dropped_rows": len(bad)}
     stored = db.read_load(engine)
     assert smard.rows == len(stored) == 48 - len(bad)
@@ -966,31 +1070,28 @@ def test_the_gap_scan_leaves_bad_rows_out_and_fills_the_hole_later(engine, caplo
     assert ingest.run_gap_scan(engine, clients)[0].gauges == {"ingest.gap_hours": 0}
 
 
-def test_a_bad_official_forecast_value_is_left_out_without_a_revision(engine) -> None:
+@both_series
+def test_a_bad_value_leaves_no_trace_in_the_history(engine, series: Series) -> None:
     clients, session = make_clients()
-    ingest.run_incremental(engine, clients, sources=("smard",), now=NOW)
+    run_smard(engine, clients)
     spoiled, revised = pd.date_range("2021-04-04T10:00Z", periods=2, freq="h")
-
-    def values(model, hour: pd.Timestamp) -> list[float]:
-        return db.read_table(engine, model, start=hour, end=hour)["forecast_mw"].tolist()
-
-    old = values(db.LoadForecastOfficial, spoiled)
-    set_smard(session, 411, {spoiled: 95_000.0, revised: 50_123.0})
-    results = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
-    step = results["smard_forecast"]
+    old = values_of(engine, series, spoiled)
+    assert len(old[1]) == 1
+    set_smard(session, series.filter_id, {spoiled: 95_000.0, revised: 50_123.0})
+    step = run_smard(engine, clients)[series.step]
     assert step.status == "warning"
     assert step.message == "1 bad row left out; 1 new/changed hours"
-    assert values(db.LoadForecastOfficial, spoiled) == old
-    assert values(db.LoadForecastOfficialRevision, spoiled) == old  # the bad value left no trace
-    assert values(db.LoadForecastOfficial, revised) == [50_123.0]
-    assert len(values(db.LoadForecastOfficialRevision, revised)) == 2
+    assert values_of(engine, series, spoiled) == old
+    now, history = values_of(engine, series, revised)
+    assert now == [50_123.0] and len(history) == 2
 
-    revisions = db.count_rows(engine, db.LoadForecastOfficialRevision)
+    # Four bad hours: the whole batch is refused, the good change in it too.
+    before = [db.read_table(engine, table) for table in (series.table, series.history)]
     four = pd.date_range("2021-04-04T05:00Z", periods=4, freq="h")
-    set_smard(session, 411, {spoiled: 50_000.0, **dict.fromkeys(four, 0.0)})
-    results = by_source(ingest.run_incremental(engine, clients, sources=("smard",), now=NOW))
-    assert results["smard_forecast"].failed
-    assert db.count_rows(engine, db.LoadForecastOfficialRevision) == revisions
+    set_smard(session, series.filter_id, {spoiled: 50_000.0, **dict.fromkeys(four, 0.0)})
+    assert run_smard(engine, clients)[series.step].failed
+    for table, rows in zip((series.table, series.history), before, strict=True):
+        pd.testing.assert_frame_equal(db.read_table(engine, table), rows)
 
 
 def weather_row(engine, city: str, hour: str) -> dict:

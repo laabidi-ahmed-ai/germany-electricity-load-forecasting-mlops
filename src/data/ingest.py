@@ -7,7 +7,7 @@ latest stored hour, re-fetching a small overlap window (upserts make that safe).
 Sources: ``smard`` (actual load and the official day-ahead load forecast) and
 ``weather`` (Open-Meteo), both keyless. Each source is validated before it is written
 and runs independently, so one failing source never blocks the others. Every value the
-official forecast has had is kept (``db.store_official_forecast``). With
+actual load and the official forecast have had is kept (``db.store_with_history``). With
 ``DD_API_KEY`` set, each run also reports rows and left-out rows per step, failed steps, the
 age of the newest actual load, weather archive hour and model forecast, how far ahead the
 stored weather forecast reaches, and whether the weather forecast came from Open-Meteo's
@@ -186,7 +186,6 @@ def _store(
     model: type[db.Base],
     *,
     validate: Callable[[pd.DataFrame], Any],
-    source: str | None = None,
     update_where: db.UpdateWhere | None = None,
 ) -> IngestResult:
     """Leave out single bad rows, validate the rest of one fetched batch and upsert it; an
@@ -195,10 +194,26 @@ def _store(
         return IngestResult(step, status="skipped", message="no rows")
     df, dropped = drop_bad_rows(df, step=step)
     validate(df)
-    if source is not None:
-        df = df.assign(source=source)
     n = db.upsert_dataframe(engine, model, df, update_where=update_where)
     return _stored_result(step, df, n, dropped)
+
+
+def _store_smard(
+    engine: Engine,
+    step: str,
+    df: pd.DataFrame,
+    model: type[db.Base],
+    *,
+    validate: Callable[[pd.DataFrame], Any],
+) -> IngestResult:
+    """``_store`` for a SMARD series, whose history is kept too: the message says how many
+    hours were new or changed."""
+    if df.empty:
+        return IngestResult(step, status="skipped", message="no rows")
+    df, dropped = drop_bad_rows(df, step=step)
+    validate(df)
+    n, changed = db.store_with_history(engine, model, df.assign(source=SOURCE_SMARD))
+    return _stored_result(step, df, n, dropped, f"{changed} new/changed hours")
 
 
 def _city_names(client: WeatherClient) -> list[str]:
@@ -214,10 +229,11 @@ def ingest_smard(
     policy: RetryPolicy = DEFAULT_RETRY,
     step: str = "smard",
 ) -> IngestResult:
-    """Actual load (SMARD filter 410) -> ``load_actual``. ``step`` is the name in the log; the
+    """Actual load (SMARD filter 410) -> ``load_actual``, plus a row in
+    ``load_actual_revision`` for every hour new or changed. ``step`` is the name in the log; the
     gap scan passes its own (to the official forecast and the weather archive too)."""
     df = client.fetch_load(start, end, policy=policy)
-    return _store(engine, step, df, db.LoadActual, validate=validate_load, source=SOURCE_SMARD)
+    return _store_smard(engine, step, df, db.LoadActual, validate=validate_load)
 
 
 def ingest_smard_forecast(
@@ -232,12 +248,7 @@ def ingest_smard_forecast(
     """Official day-ahead load forecast (SMARD filter 411) -> ``load_forecast_official``,
     plus a row in ``load_forecast_official_revision`` for every hour new or changed."""
     df = client.fetch_forecast(start, end, policy=policy)
-    if df.empty:
-        return IngestResult(step, status="skipped", message="no rows")
-    df, dropped = drop_bad_rows(df, step=step)
-    _validate_forecast(df)
-    n, revisions = db.store_official_forecast(engine, df.assign(source=SOURCE_SMARD))
-    return _stored_result(step, df, n, dropped, f"{revisions} new/changed hours")
+    return _store_smard(engine, step, df, db.LoadForecastOfficial, validate=_validate_forecast)
 
 
 def ingest_weather_history(

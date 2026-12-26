@@ -1,5 +1,6 @@
 """Shared fixtures: env isolation, a fake HTTP session, synthetic SMARD/Open-Meteo payloads,
-and the synthetic load / weather / model stand-ins the modelling tests share.
+the synthetic load / weather / model stand-ins the modelling tests share, and the checks for
+two runs at the same time, which run on SQLite and on Postgres.
 
 No unit test here touches the network. Real-network tests live in
 ``tests/test_integration_network.py`` and carry the ``integration`` marker.
@@ -8,7 +9,10 @@ No unit test here touches the network. Real-network tests live in
 from __future__ import annotations
 
 import math
+import threading
+import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlencode
@@ -209,6 +213,55 @@ def load_frame() -> pd.DataFrame:
     ts = pd.date_range("2021-03-21T23:00Z", periods=335, freq="h")
     values = [smard_value(int(t.timestamp() * 1000)) for t in ts]
     return pd.DataFrame({"timestamp_utc": ts, "load_mw": values})
+
+
+# --- Two runs that store the same hours at the same time ---
+# SQLite (tests/test_db.py) locks the whole file, Postgres (tests/test_migrations.py) only rows.
+def check_two_runs_record_a_value_once(engine: Engine, load: pd.DataFrame) -> None:
+    """Both store ``load``, the second one while the first is not committed yet: it waits, and
+    then finds the values in the history."""
+    upsert = db._upsert
+
+    def slow_upsert(conn: Any, model: Any, rows: Any, **kwargs: Any) -> None:
+        upsert(conn, model, rows, **kwargs)
+        time.sleep(0.2)
+
+    with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(2) as pool:
+        patch.setattr(db, "_upsert", slow_upsert)
+        args = (db.store_with_history, engine, db.LoadActual, load)
+        runs = [pool.submit(*args), pool.submit(*args)]
+    n = len(load)
+    assert sorted(run.result() for run in runs) == [(n, 0), (n, n)]
+    assert db.count_rows(engine, db.LoadActualRevision) == n
+
+
+def check_the_run_that_stores_last_is_the_newest(engine: Engine, load: pd.DataFrame) -> None:
+    """One run stops right before it writes ``load_actual``, and another one stores different
+    values meanwhile. The first run then stores last: its values must be the newest ones in the
+    history too."""
+    upsert = db._upsert
+    stopped, go_on = threading.Event(), threading.Event()
+
+    def stopping_upsert(conn: Any, model: Any, rows: Any, **kwargs: Any) -> None:
+        if model is db.LoadActual and threading.current_thread() is not threading.main_thread():
+            stopped.set()
+            assert go_on.wait(10)
+        upsert(conn, model, rows, **kwargs)
+
+    with pytest.MonkeyPatch.context() as patch, ThreadPoolExecutor(1) as pool:
+        patch.setattr(db, "_upsert", stopping_upsert)
+        run = pool.submit(db.store_with_history, engine, db.LoadActual, load)
+        assert stopped.wait(10)
+        time.sleep(0.02)  # on Windows the clock can stand still for 16 ms
+        db.store_with_history(engine, db.LoadActual, load.assign(load_mw=load["load_mw"] + 1))
+        time.sleep(0.02)
+        go_on.set()
+    assert run.result() == (len(load), len(load))
+    held = db.read_load(engine)
+    assert held["load_mw"].tolist() == load["load_mw"].tolist()
+    history = db.read_table(engine, db.LoadActualRevision).sort_values("ingested_at")
+    newest = history.groupby("timestamp_utc")["load_mw"].last().reset_index()
+    pd.testing.assert_frame_equal(newest, held)
 
 
 # --- Synthetic modelling data shared by the model / serving / monitoring tests ---

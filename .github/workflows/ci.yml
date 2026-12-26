@@ -85,7 +85,7 @@ jobs:
         run: |
           report=$(mktemp)
           pytest -m integration tests/test_migrations.py --junitxml="$report"
-          grep -o 'skipped="0" tests="4"' "$report" || {
-            echo "::error::Expected 4 Postgres tests and none skipped: see pytest's last lines above"
+          grep -o 'skipped="0" tests="6"' "$report" || {
+            echo "::error::Expected 6 Postgres tests and none skipped: see pytest's last lines above"
             exit 1
           }
