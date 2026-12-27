@@ -92,18 +92,18 @@ dropped, never filled. (3) Weather comes only from the issue's own stored rows. 
 models' ``train_end`` must lie before the first scored hour, or the comparison is refused.
 (5) The actuals of the scored hours are used for scoring only.
 
-Why both are replayed. ``load_actual`` keeps one value per hour: the hourly re-ingest
-overwrites it in place and re-stamps ``ingested_at``, and SMARD revises recent values. So the
-replay reads today's value of each pre-issue hour, not the value the issue read. For an issue
-before revision 0004 that value is lost; since then ``load_actual_revision`` keeps it, but the
-replay does not read it yet. On the Neon rehearsal (v3 vs v2, 7 days from 5 Nov 2026) only
-103 of 168 hours of v3's replay matched its stored forecast within 1 MW (largest difference
-2,278 MW): the lag inputs had been revised after the issues. Comparing v3's live forecasts
-with v2's replay would compare two models on different inputs; dropping the hours that
-differ would leave too few. Replaying both on the same rebuilt inputs compares the models
-and nothing else, which is also how ``margin_replay`` sized the margin (two models scored on
-the same stored inputs). A revision is a later value of an hour before the issue, never of a
-scored hour, and both models read it.
+Why both are replayed. ``load_actual`` keeps one value per hour, the newest one. SMARD changes a
+value for about two days, and once more about ten weeks after its month has ended; the ingest
+stores both changes in place and re-stamps ``ingested_at``. So the replay reads today's value of
+each pre-issue hour, not the value the issue read. For an issue before revision 0004 that value
+is lost; since then ``load_actual_revision`` keeps it, but the replay does not read it yet. On
+the Neon rehearsal (v3 vs v2, 7 days from 5 Nov 2026) only 103 of 168 hours of v3's replay
+matched its stored forecast within 1 MW (largest difference 2,278 MW): the lag inputs had been
+revised after the issues. Comparing v3's live forecasts with v2's replay would compare two
+models on different inputs; dropping the hours that differ would leave too few. Replaying both
+on the same rebuilt inputs compares the models and nothing else, which is also how
+``margin_replay`` sized the margin (two models scored on the same stored inputs). Both models
+read the same revisions, and the scored hours keep their early value (``src.monitoring.metrics``).
 
 Parity is kept as information, not a gate: how many hours the new champion's replay
 reproduces its stored forecast within ``PARITY_TOLERANCE_MW``, the largest difference, and

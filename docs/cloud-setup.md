@@ -106,16 +106,17 @@ writes.
 - Their weather inputs: 5 cities × 24 h = 120 rows per issue, ~44 k rows a year.
 - Official forecast revisions: ~50 k rows from the first copy, then ~24 a day (each new
   target day) plus any revision.
-- Load revisions: ~51 k rows from the first copy, then at most 24 per run with an ingest
-  step, because SMARD keeps changing the newest 24 hours. With 37 such runs a day (24 December
-  2026), that is at most 888 rows a day, ~325 k a year
-  ([engineering log §15](engineering-log.md#15-every-load-value-kept)). The first copy takes
-  5 MB: in the rehearsal of 26 December 2026, 51,037 rows took 5,064 kB, about 102 bytes a
-  row with its index. After that, at most ~33 MB a year.
+- Load revisions: ~51 k rows (5 MB) from the first copy, then 518 on the first full day in
+  production (26 to 27 December 2026). That is ~190 k rows or ~19 MB a year, at about 102
+  bytes a row with its index. SMARD's late corrections are read once a day and add one row for
+  each hour of a corrected month: ~8,800 a year, ~1 MB
+  ([engineering log §15](engineering-log.md#15-every-load-value-kept)).
 - Model exports: 3.4 MB × ≤5 versions.
 - MLflow tables: small.
 
-Roughly 140–190 MB after a year, comfortably inside the tier.
+Roughly 140–190 MB after a year, comfortably inside the tier. The growth measured so far gives
+about 150 MB at the end of 2027: 92 MB on 26 December 2026, plus ~20 MB a year for the load
+revisions and ~40 MB for everything else (3 November to 26 December 2026).
 `SELECT pg_size_pretty(pg_database_size(current_database()));` shows the real number.
 
 ## Things to know
@@ -128,7 +129,8 @@ Roughly 140–190 MB after a year, comfortably inside the tier.
   The ingest jobs are idempotent and incremental (each re-reads an overlap window: 48 h of
   load, 7 days of archived weather), so a re-run does not duplicate rows and a late or
   failed run mostly delays data: gaps inside the overlap window are repaired on the next
-  run. Holes older than the overlap window are not repaired automatically. Training,
+  run. Older holes are repaired by a daily scan, and SMARD's late corrections of the load are
+  read once a day ([engineering log §14 and §15](engineering-log.md)). Training,
   `bootstrap` and retrain runs are not idempotent: each one creates a new model version.
 - The drift thresholds and retrain margins are CLI/config knobs
   (`src/monitoring/retrain.py`); manual `monitor-retrain` runs with `check-only` or

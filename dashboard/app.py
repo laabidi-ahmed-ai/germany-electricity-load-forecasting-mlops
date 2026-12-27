@@ -291,7 +291,9 @@ def panel_accuracy(acc: dict[str, Any], head: dict[str, Any], days: int, tz: str
     st.subheader("Accuracy over time: model vs. official forecast")
     st.caption(
         "Each hour is scored with the latest forecast issued by its deadline, whichever model "
-        "version issued it; late issues are stored but not scored."
+        "version issued it; late issues are stored but not scored. Both forecasts are compared "
+        "with the load as SMARD showed it within 7 days after the hour, so its corrections of "
+        "whole months about ten weeks later do not change past scores."
     )
     daily, windows = acc["daily"], acc["windows"]
 

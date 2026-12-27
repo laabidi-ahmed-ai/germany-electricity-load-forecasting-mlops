@@ -139,7 +139,7 @@ def seeded(engine: Engine) -> Engine:
     ts = pd.date_range(START, periods=24 * DAYS, freq="h", tz="UTC")
     load = daily_curve(len(ts))
     rng = np.random.default_rng(0)
-    db.upsert_dataframe(
+    db.store_with_history(
         engine,
         db.LoadActual,
         pd.DataFrame({"timestamp_utc": ts, "load_mw": load, "source": "smard"}),
@@ -764,6 +764,7 @@ def test_app_renders_every_panel(seeded: Engine, monkeypatch: pytest.MonkeyPatch
         "Monitoring status",
     ]
     assert any("on time (deadline" in c.value for c in at.caption)  # the latest issue
+    assert any("load as SMARD showed it within 7 days" in c.value for c in at.caption)
     assert any("so far, on 1 scored hour(s): model MAE" in c.value for c in at.caption)
 
 
@@ -796,7 +797,7 @@ def seed_until_now(
         (db.LoadForecastOfficial, "forecast_mw", load + np.where(on_time, 2_000.0, 20_000.0)),
     ):
         rows = pd.DataFrame({"timestamp_utc": ts, column: values, "source": "smard"})
-        db.upsert_dataframe(engine, table, rows)
+        db.store_with_history(engine, table, rows)
     in_time = issue(pd.DatetimeIndex(ts[on_time]), (load + error)[on_time].to_numpy(), version="3")
     too_late = issue(
         pd.DatetimeIndex(ts[late]),
@@ -851,7 +852,7 @@ def test_first_row_judges_nothing_below_a_day_of_scored_hours(
         (db.LoadForecastOfficial, "forecast_mw", 52_000.0),
     ):
         rows = pd.DataFrame({"timestamp_utc": ts, column: value, "source": "smard"})
-        db.upsert_dataframe(engine, table, rows)
+        db.store_with_history(engine, table, rows)
     hours = pd.DatetimeIndex(ts[-14:-4])
     due = D_PLUS_1.issue_deadline(hours[0])
     first = issue(hours, 51_000.0, version="1", issued_at=due - V1_LEAD)

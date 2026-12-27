@@ -59,7 +59,7 @@ def seed(engine) -> pd.DataFrame:
     ts = pd.date_range(START, periods=24 * N_DAYS, freq="h", tz="UTC")
     load = load_curve(len(ts))
     rng = np.random.default_rng(1)
-    db.upsert_dataframe(
+    db.store_with_history(
         engine, db.LoadActual, pd.DataFrame({"timestamp_utc": ts, TARGET: load, "source": "smard"})
     )
     db.upsert_dataframe(

@@ -18,7 +18,7 @@ What broke, or turned out to be wrong, after the system went live, with the root
 | [12](#12-the-promotion-policy-a-cv-gate-a-cooldown-and-a-check-on-the-live-record) | The promotion policy | Two gates, a cooldown and an automatic rollback |
 | [13](#13-the-api-follows-champion-changes) | The API follows champion changes | No restart needed; `/health` says when data is stale |
 | [14](#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings) | Data quality | Weather checks, a daily gap scan, provider errors as warnings, single bad values left out |
-| [15](#15-every-load-value-kept) | Every load value kept | Migration `0004`; a value that SMARD replaces later is no longer lost |
+| [15](#15-every-load-value-kept) | Every load value kept | Migration `0004`: a value that SMARD replaces later is no longer lost. Its late corrections are read every night, and no past score changes |
 
 The system went live on 17 September 2026. Some problems only show up when a system runs unattended for weeks, so the approach was: **observe first, measure, then fix** — as long as a problem could not corrupt data. The ingest jobs are incremental and idempotent (each re-reads an overlap window before the last stored hour — 48 h of load, 7 days of archived weather — and upserts), so a re-run does not duplicate rows and a late or failed run mostly delays data: gaps inside the overlap window are repaired on the next run, and older holes by a daily gap scan (§14). Training, `bootstrap` and retrain runs are not idempotent: each one creates a new model version. That made it safe to leave the system alone and collect real evidence before changing anything.
 
@@ -216,7 +216,7 @@ The migration was rehearsed on a Neon branch before it ran on `main`, including 
   - **Headline.** `_previous_day1` where it was public by the issue, otherwise `_previous_day2`. In practice that is day1 for only the first hour or two of the target day: 6.6 % of the hours.
   - **Sensitivity row.** `_previous_day2` for every hour. It needs no assumption about the delay: it holds for any delay under 7 h 40 min.
   - **Guard and parity.** The code refuses any value that was not public by its issue. Cities, variables, national averaging and model mix are the live job's.
-- **The model.** It is trained once, with the champion's training code, on everything up to a year before the latest actual, with the archive weather the live model also trains on. For the scored hours only the five weather columns are replaced. The calendar is known in advance, and the load lags (48 h and older) are hours that had been published by the issue. Their *values* are the ones stored today, which for most of the year are SMARD's later corrections (limit 4 below).
+- **The model.** It is trained once, with the champion's training code, on everything up to a year before the latest actual, with the archive weather the live model also trains on. For the scored hours only the five weather columns are replaced. The calendar is known in advance, and the load lags (48 h and older) are hours that had been published by the issue. Their *values* were the ones stored on the day of the run, which for most of the year are SMARD's later corrections (limit 4 below). Since December 2026 the backtest takes each hour's early value instead (§15).
 - **No leakage of load.** A target day is scored only if the last training hour was published by its issue (2 h after its timestamp), so the model never trains on an hour published after an issue it is scored on. Its last few training days do carry archive weather that the live job would still have held as forecasts: about 5 of some 1,700 training days, and none of it about a scored hour.
 - **The same hours for every row.** An hour counts if it has an official forecast (from SMARD, so no ENTSO-E token is needed) and complete archived weather for both variants. The measured-weather row is scored on exactly those hours, with `weather_hourly`: reanalysis, except for about the last week before the run (1–6 Nov 2026), which the lagging archive has not reached and which still holds short-lead forecasts.
 - **Uncertainty.** Hourly errors are not independent: the hours of a target day share one issue and one weather run, and weather-forecast errors come in spells of several days.
@@ -246,7 +246,7 @@ Four limits remain:
 3. **One window, one model trained a year before the window ends.**
    - The weather bracket holds for the year, not month by month: in August and October 2026 issue-time weather scored better than measured weather, which is noise around a small gap.
    - In its oldest week, 1–6 Nov 2026, during the cold snap of §10, the model with issue-time weather loses: 2,704 MW against 2,578 MW.
-4. **The load inputs are corrected values.** SMARD publishes a first value for each hour and replaces the whole month with corrected values about ten weeks after it ends. The history was loaded on 17 September 2026, so up to June 2026 it holds corrected values, both as model inputs and as the load to predict. A live forecast only has the first values. The size of the effect: [results.md](results.md), section 3.
+4. **The load inputs are corrected values.** SMARD publishes a first value for each hour and replaces the whole month with corrected values about ten weeks after it ends. The history was loaded on 17 September 2026, so up to June 2026 it holds corrected values, both as model inputs and as the load to predict. A live forecast only has the first values. The size of the effect: [results.md](results.md), section 3. A new run uses the early values from July 2026 on (§15); for the months before, only the corrected ones exist.
 
 **The record.**
 - **Run:** `bootstrap` run #7, evaluate-only (`skip_backfill`, horizon `d_plus_1`, `promote` off), from branch `fair-backtest` at commit `0f16526`, on 7 Nov 2026. The latest actual was 6 Nov 2026 21:00 UTC. https://github.com/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/runs/42314970853
@@ -398,7 +398,7 @@ The margin stays at 5 %. A false rollback is cheap: it keeps a champion that alr
   - no new re-fetch after 2 minutes;
   - two short tries per request.
 
-  So its worst case (about 3.7 min) fits in the job's timeout budget with room to spare, and a large backlog, such as the first scan of a history that was never scanned, is worked off over a few nights. It never fails the job: an error in a table's queries or a re-fetch is a warning. A weather re-fetch only warns about missing values (the city set and the ranges still apply), so hours the provider never fills cannot reject the fillable ones in the same window. Holes the provider cannot fill are logged as "still missing after re-fetch" on every scan, and `ingest.gap_hours` reports them: the same non-zero value every day means the provider has no valid value for those hours.
+  So its worst case (about 3.7 min, or 4.2 min with the late corrections of §15, which share the 2 minutes) fits in the job's timeout budget with room to spare, and a large backlog, such as the first scan of a history that was never scanned, is worked off over a few nights. It never fails the job: an error in a table's queries or a re-fetch is a warning. A weather re-fetch only warns about missing values (the city set and the ranges still apply), so hours the provider never fills cannot reject the fillable ones in the same window. Holes the provider cannot fill are logged as "still missing after re-fetch" on every scan, and `ingest.gap_hours` reports them: the same non-zero value every day means the provider has no valid value for those hours.
 - **Archive errors are warnings while the archive is fresh.** Measured on 21 Nov 2026, archive-api returns rows up to 23:00 UTC of the current day, so the stored archive's normal age is −23 to +1 h. A failed archive *fetch* (an HTTP error, a timeout, a connection error, the retries giving up) is a warning while that age is at most 24 h, which is about one to two days of failed hourly fetches. Anything else stays a failure: an answer of an unexpected shape, a failed validation, a database error, an age above 24 h, or no archive stored. `weather.archive_age_hours` goes to Datadog on every run (optional monitor 8). The 7-day overlap stays: Open-Meteo's docs say its default archive "combines IFS HRES, ERA5 and ERA5-Land", the reanalysis "daily with 5 days delay" ([historical weather API](https://open-meteo.com/en/docs/historical-weather-api)). Recent values may therefore still change. That is our reading of the docs; they do not say so explicitly.
 - **Forecast fetch errors too (added after 22 Nov).** A failed weather-*forecast* fetch (both hosts, §2) is a warning while the stored forecast still reaches the end of tomorrow (Berlin), the same hour the validation requires; otherwise it fails, as do a failed validation and other errors. So a green `weather_forecast` step still means the stored forecast reaches the end of tomorrow, which is what the next D+1 forecast needs. `weather.forecast_cover_hours` (hours from now to the newest stored forecast hour, normally 47 to 71) goes to Datadog on every run (optional monitor 9). Archive rows replace forecast rows and reach a few hours ahead (up to 23:00 UTC of the current day), but never past that day, while each fetch stores forecast hours up to 23:00 UTC two days ahead, so the newest forecast row is always the newest forecast fetched.
 - **DST-exact SMARD weeks.** A week file now ends where the next local Monday begins: 167, 168 or 169 hours.
@@ -414,25 +414,48 @@ The margin stays at 5 %. A false rollback is cheap: it keeps a champion that alr
 ## 15. Every load value kept
 
 **The problem.** SMARD changes its load values after it has published them, in two ways:
-- **The newest hours, within about a day.** SMARD was read twice on 25 December 2026, at 11:48 and at 17:34 UTC. In between, 23 of the newest 24 hours had changed, by up to 151 MW. No older hour since mid-September had. Most single changes are small, but there are many: in five readings between 17:53 and 18:44 UTC that evening, 17 or 18 of the 18 hours since midnight in Berlin had new values three times out of four, by at most 17 MW.
-- **Whole months, about ten weeks after they end** (§11, limit 4). On 25 December 2026, every hour from 1 July to 17 September differed from a copy made on 17 September, by 1,170 to 1,400 MW on average per month. October was not replaced yet.
+- **The newest hours, for about two days.** SMARD was read twice on 25 December 2026, at 11:48 and at 17:34 UTC. In between, 23 of the newest 24 hours had changed, by up to 151 MW. No older hour since mid-September had. Most single changes are small, but there are many: in five readings between 17:53 and 18:44 UTC that evening, 17 or 18 of the 18 hours since midnight in Berlin had new values three times out of four, by at most 17 MW. The last change comes later: between 26 December 22:17 and 27 December 12:46 UTC, all 17 hours that were 31 to 48 hours old had changed, by up to 21 MW. On the first full day in production, the oldest value that changed was 48.4 hours old.
+- **Whole months, about ten weeks after they end** (§11, limit 4). On 25 December 2026, every hour from 1 July to 17 September differed from a copy made on 17 September, by 1,170 to 1,400 MW on average per month. October was not replaced yet. SMARD's week files say when they were made (`meta_data.created`, read on 27 December 2026): all 26 weeks that ended between April and September 2026 were last made on the 10th of the third month after, between 10:01 and 11:06 UTC. July was replaced on 10 October, September on 10 December, so October should follow on 10 January 2027.
 
 `load_actual` has one value per hour, and each new value overwrote the old one. So nobody could tell later which load a forecast had read (§12). And production had the only complete copy of the first values since July 2026: a single backfill would have replaced them.
 
 **The fix (revision `0004`).** A new table, `load_actual_revision`, keeps every value that was read, with the time. The official forecast has had such a history since revision `0003` (§9), and both now go through the same function:
 - One transaction writes both tables. `load_actual` gets the newest value. The history gets a row for each hour whose value is new or differs from the last one recorded, however little.
-- The hourly run, a backfill and the daily gap scan all store the load this way.
+- The hourly run, a backfill, the daily gap scan and the nightly re-read (below) all store the load this way.
 - The history started as a copy of `load_actual`. As in §9, that copy is a snapshot: its times say when each row was last written, not when the value was first seen. The history is complete only from the upgrade onward.
 
 **What can be rebuilt now.** The load that a forecast read is, for each hour, the newest value with `ingested_at` up to the forecast's `issued_at`. Two small gaps remain:
 - The forecast reads the load shortly before it sets `issued_at` (seconds, or minutes if it first has to fetch missing weather). A value that another job stores in between would count as read.
 - A value counts from its `ingested_at`, but other jobs see it only after the commit. On a local SQLite file, that was 5 ms later for an hourly run and 5.8 s later for a full backfill (51,000 hours, measured on 25 December 2026). Over the network to Neon it takes longer; that is not measured. A forecast that reads the load in that moment still gets the older value, but the newer one would count as read.
 
-**What is not done yet.**
-- The late corrections are not read. A normal run re-reads only the last 48 hours of load, so a month that SMARD replaces later keeps its first values, in both tables.
-- The replay after a promotion (§12) does not use the history. It still reads the values stored today.
+**The late corrections, read every night (added December 2026).** A normal run re-reads only the last 48 hours of load, so a month that SMARD replaced later kept its first values. Now the run that does the gap scan (§14) also reads the load again from 200 days back up to those 48 hours (step `smard_corrections`).
+- **Why 200 days.** The first hours of a month are about 100 days old when SMARD replaces them. The rest is time for a later correction and for nights that fail.
+- **In windows of two weeks.** Each one is checked and stored alone, so one bad month does not block the others.
+- **Limits.** It shares the 2 minutes of the gap scan, and it can only warn, never turn the job red. What a short night does not reach waits for the next ones. The newest window always comes first, and the others start one further every day, so short nights do not always leave out the same ones. Even with time for only 2 of the 15 windows a night, a corrected month is complete after 15 nights at most.
+- **It also finds rare late changes.** A normal run goes back 48 hours from the newest stored hour, so it reads an hour for the last time about 51 hours after it. The rehearsal on Neon (below) found 30 hours of October and November that SMARD had changed after that: 1.5 % of the 2,058 hours from 1 October to 25 December 2026, on six days, the last one on 7 November. Such changes are rare, but they can be large: up to 771 MW on 12 October and 159 MW on 23 October. The nightly step now reads every hour again at about three days, early enough for the early value (below).
+- **In Datadog.** `ingest.corrected_hours` is the number of hours that changed, sent also when it is 0. A day without it means that the step did not run through.
 
-**Size.** Every run with an ingest step can add up to 24 rows, one for each of the newest 24 hours. On 24 December 2026 there were 37 such runs: 28 of `ingest`, 4 of `forecast` and 5 of `monitor-retrain`. That makes at most 888 rows a day and about 325,000 a year. In the rehearsal below, a row took about 102 bytes with its index, so the table grows by at most about 33 MB a year.
+**Which value is used where.** `load_actual` now changes months later, so every reader of the load has to say which value it needs:
+
+| Reader | Value | Why |
+|---|---|---|
+| Live scores (report, dashboard, the hours a promotion check scores) and both backtests, as input and as truth | The **early value**: the last one recorded within 7 days after the hour or, if there is none, the earliest one | A past result must not change months later. A live forecast never has the corrected values either |
+| Training, cross-validation, drift check, the forecast, and the replays of §12 | The **newest value**, in `load_actual` | It is the best knowledge of the real load |
+
+- **Why 7 days.** SMARD's two kinds of change lie far apart. Almost every value is final after about two days (the exceptions are the 1.5 % above), and whole months change only about ten weeks after they end. A change after more than 7 days does not count, so the early value of an hour is final after a week.
+- **Hours from before the history.** From the time before 26 December 2026, only the value held on that day was kept. From July 2026 on it is a value from before SMARD's correction, so it counts as the early one. Up to June 2026 it is already the corrected one (§11, limit 4).
+- **The training rows of the backtests** are early values too, while the live model trains on the newest ones. It makes no measurable difference (below).
+- **No fallback.** An hour without a history gets no score, instead of quietly taking the value from `load_actual`. In production every hour has one.
+
+**What the corrections do to the numbers.** Measured on 26 December 2026 and again on the 27th, on a local copy that has the early values of 1 July to 15 September 2026:
+- **A backtest would look better without a better model.** One model, trained on the data up to 24 December 2025 and scored on the 8,760 hours after it, with measured weather: 26.3 % lower MAE than the official forecast with the early values, 28.4 % with the corrected ones.
+- **For the training they make no measurable difference.** The live recipe was trained up to five dates between 30 September and 25 November 2026 and tested on the next 28 days (the test periods overlap), with three random seeds each. With the corrected values the error changed on average by −0.2, −0.7, −0.7, 0.0 and 0.0 %, while two seeds on the same data differ by 1.1 to 4.5 %.
+
+**What is not done yet.** The early value is not always the one a forecast had read.
+- At 05:40 UTC, the load 48 hours before a target hour is only 7 to 31 hours old, and SMARD still changes such hours: by up to 26 MW between 25 and 26 December 2026, and by up to 390 MW between 26 and 27 December. In the rehearsal of §12, changes like these moved a replayed forecast by up to 2,278 MW in one hour.
+- The history has what an exact replay needs, but neither the backtests nor the replay after a promotion rebuild it. The backtests read the early values, the replay today's.
+
+**Size.** On the first full day in production, 39 runs with an ingest step added 518 rows (below). At about 102 bytes a row with its index, that is about 190,000 rows or 19 MB a year. A run can add at most 50 rows: one for each of the 49 hours it reads again, and one for a new hour. The late corrections add one row for each hour of a corrected month: about 8,800 a year, or 1 MB.
 
 The migration was rehearsed on a Neon branch on 26 December 2026, with two real ingests one right after the other. Runbook: [operations.md](operations.md) (*Keep every load value*).
 
@@ -447,3 +470,37 @@ The migration was rehearsed on a Neon branch on 26 December 2026, with two real 
 | Downgrade → upgrade: rows in the history | 51,052 → 51,038 (the 14 older values are gone) → `alembic check` clean |
 | Dashboard role can read the new table | yes, without a `GRANT` |
 | Database size before the upgrade / at the end | 87 MB / 92 MB |
+
+Counted in production one day after the upgrade:
+
+| First full day in production, from 26 December 2026, 21:29 UTC | |
+|---|---|
+| Runs with an ingest step | 39; 34 of them stored something |
+| Rows added to the history | 518: 21 new hours and 497 changed values |
+| Greatest age at which a value changed | 48.4 hours |
+| Hours whose newest value in the history is not the one in `load_actual` | 0 |
+
+The nightly re-read was tried on a copy of the local database on 27 December 2026, with SMARD's real answers. That copy ended on 17 September, so it had the early values of July to mid-September. Runbook: [operations.md](operations.md) (*Read the late corrections*).
+
+| On a copy of the local database (SQLite) | |
+|---|---|
+| Hours read again, in 15 windows | 4,752, 2026-06-10 12:00 to 2026-12-25 11:00 UTC, in 8 s |
+| Hours corrected in July / August / to 15 September 2026 | 744 / 744 / 352, by 1,169 / 1,343 / 1,453 MW on average |
+| Early values that changed | 0 of 51,061 |
+| The same step again | 0 hours changed |
+| Live scores over 30, 90 and 180 days and both one-year backtests, before and after the step | identical |
+| Reading the early values of 180 days, with 40 values per hour in the history | 0.4 s |
+
+It was then rehearsed on a Neon branch of production the same day, started from a laptop:
+
+| Rehearsal (`rehearse-corrections`) | |
+|---|---|
+| Whole run with `--gap-scan now` | 39.1 s, of which the new step took about 11 s, 15 of 15 windows |
+| Hours corrected in July / August / September 2026 | 744 / 744 / 720, every hour, by 1,169 / 1,343 / 1,405 MW on average |
+| Late changes in October / November | 23 / 7 hours, by 85 / 9 MW on average |
+| Their days, hours (Berlin time) and largest change | 7 Oct, 00–11: 9 MW; 12 Oct, 00–01: 771 MW; 23 Oct, 13–20: 159 MW; 25 Oct, 00: 2 MW; 2 Nov, 00–01: 35 MW; 7 Nov, 00–04: 3 MW |
+| Hours whose newest value in the history is not the one in `load_actual` | 0 before, 0 after the step, 0 after the way back |
+| The same step again | 0 hours changed |
+| Live scores over 30, 90 and 180 days to 20 December 22:00 UTC, before and after the step | identical (the official forecast alone over 180 days: 1,843 MW) |
+| The way back (runbook, *Rollback*) | no corrected month left |
+| Reading the early values of 180 days, with 40 more values per hour in the history | 0.7 s |

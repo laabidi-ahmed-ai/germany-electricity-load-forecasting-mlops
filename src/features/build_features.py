@@ -1,6 +1,7 @@
 """Leakage-safe feature engineering for day-ahead hourly load forecasting.
 
-Input: hourly actual load (``db.read_load``) and national-average weather.
+Input: hourly actual load (``db.read_load``; for the backtests its early values,
+``db.read_early_load``) and national-average weather.
 Output: one row per hour, indexed by ``timestamp_utc``, with the target ``load_mw``
 plus the feature columns listed in ``feature_columns()``.
 
@@ -212,9 +213,14 @@ def load_inputs(
     *,
     start: pd.Timestamp | None = None,
     end: pd.Timestamp | None = None,
+    early_load: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read load + per-city weather from the DB; return (load, national-average weather)."""
-    load = db.read_load(engine, start=start, end=end)
+    """Read load + per-city weather from the DB; return (load, national-average weather).
+
+    The load is the newest value of each hour or, with ``early_load``, the early one.
+    """
+    read_load = db.read_early_load if early_load else db.read_load
+    load = read_load(engine, start=start, end=end)
     weather = db.read_table(engine, db.WeatherHourly, start=start, end=end)
     weather_avg = national_average(weather)
     log.info(
@@ -232,12 +238,18 @@ def build_features(
     start: date | str | pd.Timestamp | None = None,
     end: date | str | pd.Timestamp | None = None,
     output: Path | None = DEFAULT_OUTPUT,
+    early_load: bool = False,
 ) -> pd.DataFrame:
-    """Full pipeline: DB -> feature frame (-> parquet if ``output`` is given)."""
+    """Full pipeline: DB -> feature frame (-> parquet if ``output`` is given).
+
+    The load comes at its newest value, which SMARD may have corrected months later. The
+    backtests pass ``early_load=True`` (``db.read_early_load``): a live forecast never has the
+    corrected values, and they would make a backtest look better without a better model.
+    """
     engine = engine or db.get_engine()
     start_ts = db.to_utc(start) if start is not None else db.to_utc(get_settings().data_start_date)
     end_ts = db.to_utc(end) if end is not None else None
-    load, weather_avg = load_inputs(engine, start=start_ts, end=end_ts)
+    load, weather_avg = load_inputs(engine, start=start_ts, end=end_ts, early_load=early_load)
     df = build_feature_frame(load, weather_avg)
     if output is not None:
         output.parent.mkdir(parents=True, exist_ok=True)

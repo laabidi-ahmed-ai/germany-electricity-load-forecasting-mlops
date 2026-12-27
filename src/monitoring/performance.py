@@ -10,9 +10,13 @@ code is shared with the dashboard in ``src.monitoring.metrics``.
 ``backtest_vs_official`` covers the time before live history exists: it trains a
 LightGBM on all data strictly before the last ``days`` days, predicts that window with
 day-ahead features and scores it against the official forecast on the same hours. It
-never uses the champion itself, which has seen those hours. Its holdout weather is what
-``weather_hourly`` holds - mostly measured (reanalysis); ``--fair-weather`` replays each D+1
-issue with the weather forecast available at the time instead (``src.monitoring.fair_backtest``).
+never uses the champion itself, which has seen those hours. Its load, as input and as the
+truth, is the early value the live scores use (``src.monitoring.metrics``), so SMARD's late
+corrections do not change its result. It also trains on early values, the live model on the
+newest ones; that makes no measurable difference (docs/engineering-log.md §15). Its holdout
+weather is what ``weather_hourly`` holds - mostly measured (reanalysis); ``--fair-weather``
+replays each D+1 issue with the weather forecast available at the time instead
+(``src.monitoring.fair_backtest``).
 
 CLI::
 
@@ -212,7 +216,8 @@ def backtest_vs_official(
     """Train once before the window, forecast it with ``horizon``-valid features, compare."""
     from src.models.train import fit_model
 
-    frame = frame if frame is not None else build_features(engine, output=None)
+    if frame is None:
+        frame = build_features(engine, output=None, early_load=True)
     train, holdout = split_for_backtest(frame, days, as_of)
 
     model, cols = fit_model(train, horizon, params)

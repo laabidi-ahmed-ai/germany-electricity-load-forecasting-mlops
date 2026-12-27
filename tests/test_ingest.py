@@ -767,6 +767,7 @@ def test_gap_scan_modes(engine, mode: str, hour: int, scans: bool) -> None:
     steps = {r.source for r in ingest.run_incremental(engine, clients, now=now, gap_scan=mode)}
     assert ("smard_gaps" in steps) is scans
     assert ("weather_archive_gaps" in steps) is scans
+    assert ("smard_corrections" in steps) is scans
 
 
 def test_unknown_gap_scan_mode_is_rejected() -> None:

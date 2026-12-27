@@ -134,6 +134,7 @@ def latest_forecast_frame(engine: Engine, *, context_hours: int = 48) -> pd.Data
     past = metrics.latest_on_time_issues(metrics.model_issues(engine, before)).rename(
         columns={"forecast_mw": "past_model_mw"}
     )[["timestamp_utc", "past_model_mw"]]
+    # The newest value. Until SMARD corrects the month, ten weeks later, it is the scored one too.
     actual = db.read_load(engine, start=start, end=end).rename(columns={"load_mw": "actual_mw"})
     official = db.read_table(
         engine, db.LoadForecastOfficial, start=start, end=end, source=SOURCE_SMARD

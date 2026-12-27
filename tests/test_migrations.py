@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import configparser
 import os
+import re
 import subprocess
 import sys
 from collections.abc import Iterator
@@ -34,6 +35,7 @@ from sqlalchemy.exc import DBAPIError
 from config.settings import PROJECT_ROOT
 from src.data import db
 from tests.conftest import (
+    check_the_early_load,
     check_the_run_that_stores_last_is_the_newest,
     check_two_runs_record_a_value_once,
 )
@@ -973,3 +975,34 @@ def test_two_runs_at_the_same_time_on_postgres(postgres: Engine, load_frame: pd.
     load = load_frame.assign(source="smard")
     check_two_runs_record_a_value_once(postgres, load)
     check_the_run_that_stores_last_is_the_newest(postgres, load)
+
+
+def runbook_sql(first_words: str) -> str:
+    """The SQL block of docs/operations.md whose first comment starts with ``first_words``: the
+    test runs exactly what the runbook tells a person to run."""
+    runbook = (PROJECT_ROOT / "docs" / "operations.md").read_text(encoding="utf-8")
+    (block,) = re.findall(rf"```sql\s+(-- {re.escape(first_words)}.*?)```", runbook, re.DOTALL)
+    return block
+
+
+@pytest.mark.integration
+@requires_postgres
+def test_the_early_load_on_postgres(postgres: Engine) -> None:
+    """Not a migration, but an age is computed differently on Postgres than on SQLite, where
+    tests/test_db.py runs the same cases. Then two queries of the runbook, which are Postgres
+    only: the corrected hours per month, and the way back."""
+    db.init_db(postgres)
+    check_the_early_load(postgres)
+
+    corrected = text(runbook_sql("Hours whose value in load_actual is not the early one"))
+    with postgres.connect() as conn:  # three hours of each source: by 1,900, 300 and 1,500 MW
+        assert [tuple(row) for row in conn.execute(corrected)] == [("2025-10", 6, 1_233.0)]
+
+    put_back = text(runbook_sql("Put the early values back"))
+    with postgres.begin() as conn:
+        assert conn.execute(put_back).rowcount == 6
+    pd.testing.assert_frame_equal(db.read_load(postgres), db.read_early_load(postgres))
+    assert count(postgres, MISMATCHES) == 0  # the newest rows of the history say the same
+    with postgres.begin() as conn:
+        assert conn.execute(corrected).all() == []
+        assert conn.execute(put_back).rowcount == 0  # a second time changes nothing
