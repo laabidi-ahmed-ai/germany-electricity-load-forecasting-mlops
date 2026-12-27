@@ -64,7 +64,7 @@ def make_world(
     ts = pd.date_range(START, periods=24 * N_DAYS, freq="h", tz="UTC")
     load = load_curve(len(ts))
     rng = np.random.default_rng(3)
-    db.upsert_dataframe(
+    db.store_with_history(
         engine, db.LoadActual, pd.DataFrame({"timestamp_utc": ts, TARGET: load, "source": "smard"})
     )
     db.upsert_dataframe(
@@ -449,15 +449,16 @@ def test_a_revision_that_flips_the_live_ranking_does_not_decide_the_verdict(
     w = make_world(engine, monkeypatch, new_bias=0.0, previous_bias=300.0)
     for day in ("2024-01-28", "2024-01-30", "2024-02-01"):
         revise_lags(engine, day, 24)  # a whole day each: the replay moves, the stored does not
-    with engine.begin() as conn:  # and the actuals of those days follow the revised level
+    with engine.begin() as conn:  # and the actuals of those days are at the revised level
         for day in ("2024-01-28", "2024-01-30", "2024-02-01"):
             first = pd.Timestamp(day).tz_localize("Europe/Berlin").tz_convert("UTC")
             stamps = pd.date_range(first, periods=24, freq="h")
-            conn.execute(
-                update(db.LoadActual)
-                .where(db.LoadActual.timestamp_utc.in_(list(stamps.to_pydatetime())))
-                .values(load_mw=db.LoadActual.load_mw + 2_000)
-            )
+            for table in (db.LoadActual, db.LoadActualRevision):  # the scores read the history
+                conn.execute(
+                    update(table)
+                    .where(table.timestamp_utc.in_(list(stamps.to_pydatetime())))
+                    .values(load_mw=table.load_mw + 2_000)
+                )
     c = compare(w)
     assert c.n_compared == WEEK_HOURS and c.n_parity == WEEK_HOURS - 3 * 24
     assert c.new_live_mae > 1.05 * c.previous_mae  # live vs replay: "worse by more than 5 %"

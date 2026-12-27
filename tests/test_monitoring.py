@@ -81,7 +81,7 @@ def seed_db(
     ts = pd.date_range(START, periods=24 * days, freq="h", tz="UTC")
     load = load_curve(len(ts))
     rng = np.random.default_rng(1)
-    db.upsert_dataframe(
+    db.store_with_history(
         engine, db.LoadActual, pd.DataFrame({"timestamp_utc": ts, TARGET: load, "source": "smard"})
     )
     db.upsert_dataframe(
@@ -317,16 +317,21 @@ def test_report_reads_each_table_once(engine, monkeypatch) -> None:
     """Actual and official load are read once and shared by every window and score."""
     seed_db(engine)
     reads: list[str] = []
-    original = db.read_table
+    read_table, read_early_load = db.read_table, db.read_early_load
 
     def counting(eng, model, **kwargs):
         reads.append(model.__tablename__)
-        return original(eng, model, **kwargs)
+        return read_table(eng, model, **kwargs)
+
+    def counting_early(eng, **kwargs):
+        reads.append("early load")
+        return read_early_load(eng, **kwargs)
 
     monkeypatch.setattr(db, "read_table", counting)
+    monkeypatch.setattr(db, "read_early_load", counting_early)
     report = perf.compute_report(engine, as_of=AS_OF)
     assert report.has_data and report.official_only
-    assert sorted(reads) == ["load_actual", "load_forecast_model", "load_forecast_official"]
+    assert sorted(reads) == ["early load", "load_forecast_model", "load_forecast_official"]
 
 
 def test_window_needs_minimum_hours(engine) -> None:

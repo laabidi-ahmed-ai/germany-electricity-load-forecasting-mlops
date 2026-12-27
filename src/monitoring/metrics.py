@@ -10,6 +10,11 @@ the latest issue made by that issue's deadline (``Horizon.issue_deadline``; for 
 12:00 Berlin the day before). A late issue is kept but never scored. Each hour of a
 window is ``on_time``, ``late`` (issues exist, all after the deadline) or ``missing``
 (none); ``on_time_pct`` is the on-time share.
+
+The load an hour is scored against is its early value: the last one recorded within 7 days
+after the hour or, if there is none, the earliest one (``db.read_early_load``). SMARD replaces
+whole months of load about ten weeks after they end. Training and forecasts then use the
+corrected values (``load_actual``), but no past score changes.
 """
 
 from __future__ import annotations
@@ -58,10 +63,13 @@ def actual_vs_official(
 ) -> pd.DataFrame:
     """Hours with both an actual and an official forecast: ``timestamp_utc, actual_mw, official_mw``.
 
-    Read once per report: the official-only score comes straight from it, and
-    ``with_model_forecast`` adds the model's forecast for the head-to-head.
+    ``actual_mw`` is the early value of the load (see the module). Read once per report: the
+    official-only score comes straight from it, and ``with_model_forecast`` adds the model's
+    forecast for the head-to-head.
     """
-    actual = db.read_load(engine, start=start, end=end).rename(columns={"load_mw": "actual_mw"})
+    actual = db.read_early_load(engine, start=start, end=end).rename(
+        columns={"load_mw": "actual_mw"}
+    )
     official = db.read_table(
         engine, db.LoadForecastOfficial, start=start, end=end, source=SOURCE_SMARD
     ).rename(columns={"forecast_mw": "official_mw"})[["timestamp_utc", "official_mw"]]

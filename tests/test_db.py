@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from src.data import db
 from tests.conftest import (
+    check_the_early_load,
     check_the_run_that_stores_last_is_the_newest,
     check_two_runs_record_a_value_once,
 )
@@ -75,6 +76,18 @@ def test_only_the_latest_recorded_value_of_each_hour_is_read(engine) -> None:
         ("smard", 51_000.0),
         ("other", 56_000.0),
     }
+
+
+def test_the_early_load_is_the_last_value_within_7_days_or_the_earliest(engine) -> None:
+    check_the_early_load(engine)
+
+
+def test_the_early_load_does_not_fall_back_to_load_actual(engine, load_frame) -> None:
+    """An hour without a history is an error to be seen, not one to be hidden."""
+    db.upsert_dataframe(engine, db.LoadActual, _rows(load_frame))
+    assert len(db.read_load(engine)) == len(load_frame) and db.read_early_load(engine).empty
+    db.store_with_history(engine, db.LoadActual, _rows(load_frame))
+    pd.testing.assert_frame_equal(db.read_early_load(engine), db.read_load(engine))
 
 
 def test_two_runs_at_the_same_time_record_a_value_once(engine, load_frame) -> None:

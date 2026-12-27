@@ -37,12 +37,17 @@ becomes a ``warning`` result. Daily is best effort: a day whose 02:00 UTC hour h
 start is skipped, and two runs starting in that hour both scan - harmless, because the scan
 is idempotent and bounded.
 
+After the scan, in what is left of its budget, the same run reads the load of the last 200 days
+again (``run_corrections``), because SMARD replaces whole months about ten weeks after they end.
+``load_actual`` then holds the corrected values and the history both; the scores keep the early
+ones (``db.read_early_load``). This step never fails the job either.
+
 Examples::
 
     python -m src.data.ingest --backfill
     python -m src.data.ingest --backfill --sources smard --end 2021-03-31
     python -m src.data.ingest                       # incremental
-    python -m src.data.ingest --gap-scan now        # incremental + gap scan
+    python -m src.data.ingest --gap-scan now        # incremental + gap scan + corrections
 """
 
 from __future__ import annotations
@@ -67,6 +72,7 @@ from src.data import db
 from src.data._http import DEFAULT_RETRY, FetchError, RetryPolicy
 from src.data.smard_client import FORECAST_LOOKAHEAD, SmardClient
 from src.data.validation import (
+    ONE_HOUR,
     WEATHER_MAX_NAN_SHARE,
     DataValidationError,
     Gap,
@@ -90,7 +96,8 @@ SOURCE_WEATHER = "weather"
 ALL_SOURCES: tuple[str, ...] = (SOURCE_SMARD, SOURCE_WEATHER)
 LOCAL_TZ = "Europe/Berlin"
 
-# How far back an incremental run re-fetches, to pick up late corrections.
+# How far back every run reads the load again, because SMARD keeps changing a new value for
+# about two days. Its late corrections of whole months are read once a day (CORRECTIONS_REACH).
 LOAD_OVERLAP = pd.Timedelta(hours=48)
 # The archive's rows arrive the same day (measured 21 Nov 2026: values up to 23:00 UTC of the
 # current day; src.data.weather_client). Recent values may still change - Open-Meteo's docs
@@ -108,18 +115,30 @@ GAP_SCAN_MODES: tuple[str, ...] = (GAP_SCAN_OFF, GAP_SCAN_DAILY, GAP_SCAN_NOW)
 GAP_SCAN_HOUR_UTC = 2  # "daily" scans in the run that starts in this hour
 # Old data is not urgent: two short tries per request, then leave it for the next day.
 GAP_SCAN_RETRY = RetryPolicy(retries=2, backoff=3.0, timeout=(5.0, 10.0))
-GAP_SCAN_BUDGET_SECONDS = 120.0  # no re-fetch starts after this
+GAP_SCAN_BUDGET_SECONDS = 120.0  # no re-fetch starts after this; the corrections share it
 GAP_SCAN_MAX_WINDOWS = 10  # per source and scan; the rest waits for the next scan
 # A re-fetch window spans at most 6 days, so it crosses at most one SMARD week boundary
 # (weeks are >= 167 h): an index request + at most 2 week files; one Open-Meteo request.
 GAP_SCAN_WINDOW = pd.Timedelta(days=6)
 SMARD_REQUESTS_PER_WINDOW = 3
 
+# --- Late corrections of the load ---
+# SMARD replaces a month about ten weeks after it ends, when its first hours are about 100 days
+# old. 200 days leave time for a later correction and for nights that fail.
+CORRECTIONS_REACH = pd.Timedelta(days=200)
+# From the first to the last hour of a window: two weeks, 336 hours. That crosses at most two
+# SMARD week boundaries: an index request + at most 3 week files.
+CORRECTIONS_WINDOW = pd.Timedelta(hours=14 * 24 - 1)
+SMARD_REQUESTS_PER_CORRECTIONS_WINDOW = 4
+CORRECTIONS_STEP = "smard_corrections"
+
 
 def gap_scan_worst_case_seconds() -> float:
-    """The scan when every request stalls: re-fetches start until the budget is used, and the
-    last one started may then take its own worst case (a SMARD window, the longest)."""
-    return GAP_SCAN_BUDGET_SECONDS + SMARD_REQUESTS_PER_WINDOW * GAP_SCAN_RETRY.worst_case_seconds()
+    """What ``--gap-scan`` adds to a run when every request stalls: the scan and the corrections
+    start windows until their one budget is used, and the last one started may then take its own
+    worst case (a window of the corrections, the longest)."""
+    requests = max(SMARD_REQUESTS_PER_WINDOW, SMARD_REQUESTS_PER_CORRECTIONS_WINDOW)
+    return GAP_SCAN_BUDGET_SECONDS + requests * GAP_SCAN_RETRY.worst_case_seconds()
 
 
 @dataclass
@@ -132,6 +151,7 @@ class IngestResult:
     message: str = ""
     error_kind: str = ""  # of a failed step: validation | fetch | other
     gauges: dict[str, float] = field(default_factory=dict)  # extra metrics of this step
+    changed: int = 0  # hours new or changed, in the steps that keep a history
 
     @property
     def failed(self) -> bool:
@@ -213,7 +233,9 @@ def _store_smard(
     df, dropped = drop_bad_rows(df, step=step)
     validate(df)
     n, changed = db.store_with_history(engine, model, df.assign(source=SOURCE_SMARD))
-    return _stored_result(step, df, n, dropped, f"{changed} new/changed hours")
+    result = _stored_result(step, df, n, dropped, f"{changed} new/changed hours")
+    result.changed = changed
+    return result
 
 
 def _city_names(client: WeatherClient) -> list[str]:
@@ -230,8 +252,9 @@ def ingest_smard(
     step: str = "smard",
 ) -> IngestResult:
     """Actual load (SMARD filter 410) -> ``load_actual``, plus a row in
-    ``load_actual_revision`` for every hour new or changed. ``step`` is the name in the log; the
-    gap scan passes its own (to the official forecast and the weather archive too)."""
+    ``load_actual_revision`` for every hour new or changed. ``step`` is the name in the log: the
+    gap scan passes its own (to the official forecast and the weather archive too), and so do the
+    late corrections."""
     df = client.fetch_load(start, end, policy=policy)
     return _store_smard(engine, step, df, db.LoadActual, validate=validate_load)
 
@@ -424,7 +447,7 @@ def _resume_from(
     default: pd.Timestamp,
     **filters: Any,
 ) -> pd.Timestamp:
-    """Latest stored hour minus ``overlap`` (to pick up late corrections), else ``default``."""
+    """Latest stored hour minus ``overlap`` (values that may still change), else ``default``."""
     latest = db.latest_timestamp(engine, model, **filters)
     return default if latest is None else latest - overlap
 
@@ -473,7 +496,8 @@ def run_incremental(
     now: pd.Timestamp | None = None,
     gap_scan: str = GAP_SCAN_OFF,
 ) -> list[IngestResult]:
-    """Pull only new hours since the latest stored timestamp per source (+ the gap scan)."""
+    """Pull only new hours since the latest stored timestamp per source (+ the gap scan and,
+    after it, the late corrections)."""
     settings = get_settings()
     now_ts = now or pd.Timestamp.now(tz="UTC")
     scan = should_scan(gap_scan, now_ts)
@@ -521,11 +545,19 @@ def run_incremental(
         results.append(tolerate_forecast_failure(engine, forecast, now_ts))
 
     if scan:
+        started = time.monotonic()
         try:
             results += run_gap_scan(engine, clients, sources=sources)
         except Exception as err:  # the scan never fails the run
             log.exception("gap scan failed")
             results.append(IngestResult("gap_scan", status="warning", message=str(err)))
+        if SOURCE_SMARD in sources:
+            left = GAP_SCAN_BUDGET_SECONDS - (time.monotonic() - started)
+            try:
+                results.append(run_corrections(engine, clients.smard, budget_seconds=left))
+            except Exception as err:  # nor do the corrections
+                log.exception("%s failed", CORRECTIONS_STEP)
+                results.append(IngestResult(CORRECTIONS_STEP, status="warning", message=str(err)))
     return results
 
 
@@ -738,6 +770,100 @@ def run_gap_scan(
     return results
 
 
+# --- Late corrections ---
+def correction_windows(
+    first: pd.Timestamp, last: pd.Timestamp
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    """The hours ``[first, last]`` in windows of at most two weeks, from the newest to the oldest
+    (``run_corrections`` reads them in another order)."""
+    windows: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    while last >= first:
+        start = max(first, last - CORRECTIONS_WINDOW)
+        windows.append((start, last))
+        last = start - ONE_HOUR
+    return windows
+
+
+def run_corrections(
+    engine: Engine,
+    client: SmardClient,
+    *,
+    budget_seconds: float = GAP_SCAN_BUDGET_SECONDS,
+    clock: Callable[[], float] = time.monotonic,
+) -> IngestResult:
+    """Read the load of the last ``CORRECTIONS_REACH`` again, up to the overlap that every run
+    reads: SMARD replaces whole months about ten weeks after they end.
+
+    Each window goes through the normal, validated step alone, so one bad month does not block
+    the others. The newest one comes first, because only hours under 7 days old can still change
+    their early value (``db.read_early_load``). The others follow, starting one further every
+    day: nights too short for all of them then leave out different ones, not always the same. No
+    window starts once ``budget_seconds`` have passed; the rest waits for the next nights.
+    Requests use ``GAP_SCAN_RETRY``.
+
+    A window that was not read or not stored makes the result a ``warning``, never a failure.
+    ``ingest.corrected_hours`` reports the new or changed hours, also when there are none, but
+    only if every window was stored: a day without it means that the step did not run through.
+    """
+    started = clock()
+    result = IngestResult(CORRECTIONS_STEP)
+    latest = db.latest_timestamp(engine, db.LoadActual, source=SOURCE_SMARD)
+    earliest = db.earliest_timestamp(engine, db.LoadActual, source=SOURCE_SMARD)
+    if latest is None or earliest is None:
+        result.status, result.message = "skipped", "no rows"
+        return result
+    first = max(latest - CORRECTIONS_REACH, earliest)  # never before the stored history
+    last = latest - LOAD_OVERLAP - ONE_HOUR
+    windows = correction_windows(first, last)
+    older = windows[1:]  # these start one further every day (docstring)
+    turn = latest.toordinal() % len(older) if older else 0
+    windows = [*windows[:1], *older[turn:], *older[:turn]]
+
+    stored = 0
+    for i, (start, end) in enumerate(windows):
+        if clock() - started >= budget_seconds:
+            log.warning(
+                "%s: the time budget is used - %d window(s) left for the next nights",
+                CORRECTIONS_STEP,
+                len(windows) - i,
+            )
+            break
+        try:
+            fetched = ingest_smard(
+                engine, client, start, end, policy=GAP_SCAN_RETRY, step=CORRECTIONS_STEP
+            )
+        except Exception as err:  # old data: never fail the job, try again the next night
+            log.warning("%s: %s -> %s failed: %s", CORRECTIONS_STEP, start, end, err)
+            continue
+        if fetched.status == "skipped":
+            log.warning("%s: SMARD sent no values for %s -> %s", CORRECTIONS_STEP, start, end)
+            continue
+        if fetched.status == "warning":  # single bad rows left out; the log names them
+            result.status = "warning"
+        stored += 1
+        result.rows += fetched.rows
+        result.changed += fetched.changed
+        if fetched.changed:
+            log.info(
+                "%s: %d new/changed hours in %s -> %s",
+                CORRECTIONS_STEP,
+                fetched.changed,
+                start,
+                end,
+            )
+
+    if windows:
+        result.start, result.end = first, last
+    result.message = (
+        f"{result.changed} new/changed hours; stored {stored} of {len(windows)} window(s)"
+    )
+    if stored == len(windows):
+        result.gauges["ingest.corrected_hours"] = result.changed
+    else:
+        result.status = "warning"
+    return result
+
+
 def summarize(results: Sequence[IngestResult]) -> str:
     lines = []
     for r in results:
@@ -766,7 +892,8 @@ def build_parser() -> argparse.ArgumentParser:
         choices=GAP_SCAN_MODES,
         default=GAP_SCAN_OFF,
         help=(
-            f"incremental runs only: re-fetch holes older than the overlap - '{GAP_SCAN_DAILY}' "
+            "incremental runs only: re-fetch holes older than the overlap, then read SMARD's late "
+            f"corrections of the load - '{GAP_SCAN_DAILY}' "
             f"in the run that starts in the {GAP_SCAN_HOUR_UTC:02d}:00 UTC hour, "
             f"'{GAP_SCAN_NOW}' at once (default: {GAP_SCAN_OFF})"
         ),

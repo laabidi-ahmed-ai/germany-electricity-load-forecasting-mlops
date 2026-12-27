@@ -40,8 +40,11 @@ from sqlalchemy import (
     String,
     Table,
     Text,
+    and_,
+    case,
     create_engine,
     delete,
+    extract,
     func,
     insert,
     inspect,
@@ -66,6 +69,11 @@ DateLike = date | datetime | str | pd.Timestamp
 # ``source`` value of the load tables: both the actual load and the official day-ahead
 # forecast come from SMARD (the column stays in the key so another source can sit beside it).
 SOURCE_SMARD = "smard"
+
+# How long after its hour a load value still counts as early (``read_early_load``). SMARD keeps
+# changing a new value for about two days, and replaces whole months about ten weeks after they
+# end, so 7 days lie safely between the two (docs/engineering-log.md §15).
+EARLY_LOAD_AGE = pd.Timedelta(days=7)
 
 # When a day starts for the once-per-day guard (``happened_today``). GitHub's backup cron can
 # start almost a day late: a run just after midnight still belongs to the day before, and
@@ -144,7 +152,7 @@ class Base(DeclarativeBase):
 
 
 class LoadActual(Base):
-    """Hourly actual total load (``source`` = ``smard``)."""
+    """Hourly actual total load (``source`` = ``smard``): the newest value of each hour."""
 
     __tablename__ = "load_actual"
 
@@ -163,7 +171,8 @@ class LoadActualRevision(Base):
     upgrade, with ``ingested_at`` = when each row was last written. From that upgrade onward,
     the value ``load_actual`` held at a time T is the newest one here with ``ingested_at`` up
     to T. A value counts from its ``ingested_at``, but other jobs see it only after the
-    commit (docs/engineering-log.md §15 says how long that takes).
+    commit (docs/engineering-log.md §15 says how long that takes). The scores and the backtests
+    read each hour's early value from here (``read_early_load``).
     """
 
     __tablename__ = "load_actual_revision"
@@ -730,9 +739,51 @@ def read_table(
 def read_load(
     engine: Engine, *, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None
 ) -> pd.DataFrame:
-    """Hourly actual load ``[timestamp_utc, load_mw]``."""
+    """Hourly actual load ``[timestamp_utc, load_mw]``, the newest value of each hour."""
     df = read_table(engine, LoadActual, start=start, end=end, source=SOURCE_SMARD)
     return df.loc[:, ["timestamp_utc", "load_mw"]].reset_index(drop=True)
+
+
+def read_early_load(
+    engine: Engine, *, start: pd.Timestamp | None = None, end: pd.Timestamp | None = None
+) -> pd.DataFrame:
+    """``read_load`` with the early value of each hour: the last one recorded within
+    ``EARLY_LOAD_AGE`` after the hour or, if there is none, the earliest one.
+
+    For the scores and the backtests: a correction SMARD makes ten weeks later must not change a
+    past result. There is no fallback to ``load_actual``: every hour stored there has a history.
+
+    An hour can have dozens of values, so the database picks one, not Python. An age in seconds
+    is the same expression for SQLite and Postgres, which add days to a time differently.
+    """
+    h = LoadActualRevision
+    age_seconds = extract("epoch", h.ingested_at) - extract("epoch", h.timestamp_utc)
+    in_time = case((age_seconds <= int(EARLY_LOAD_AGE.total_seconds()), h.ingested_at))
+    picked = select(
+        h.timestamp_utc,
+        h.source,
+        func.coalesce(func.max(in_time), func.min(h.ingested_at)).label("ingested_at"),
+    ).where(h.source == SOURCE_SMARD)
+    if start is not None:
+        picked = picked.where(h.timestamp_utc >= to_utc(start).to_pydatetime())
+    if end is not None:
+        picked = picked.where(h.timestamp_utc <= to_utc(end).to_pydatetime())
+    early = picked.group_by(h.timestamp_utc, h.source).subquery("early")
+    stmt = (
+        select(h.timestamp_utc, h.load_mw)
+        .join(
+            early,
+            and_(
+                h.timestamp_utc == early.c.timestamp_utc,
+                h.source == early.c.source,
+                h.ingested_at == early.c.ingested_at,
+            ),
+        )
+        .order_by(h.timestamp_utc)
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(stmt).all()
+    return _frame(rows, [h.__table__.c.timestamp_utc, h.__table__.c.load_mw])
 
 
 def read_latest_model_forecast(engine: Engine) -> pd.DataFrame:

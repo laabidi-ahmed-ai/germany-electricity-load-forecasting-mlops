@@ -45,9 +45,16 @@ scored only if the last training hour could have been published by its issue
 after any issue it is scored on. Its last few training days do carry archive weather that the
 live job would still have held as forecasts (the archive lags by days): about 5 of some 1,700
 training days, and none of it about a scored hour. Only the holdout's five weather columns are
-replaced; its load lags (>= 48 h for D+1) and calendar features are already known at the
-issue. The same cities, variables and national averaging as live are used
+replaced. Its calendar is known in advance, and its load lags (>= 48 h for D+1) are hours that
+were published by the issue. The same cities, variables and national averaging as live are used
 (``src.data.weather_client``).
+
+The load, as input and as the truth, is the early value of each hour (``db.read_early_load``),
+not SMARD's correction about ten weeks later. It is close to what the issue read, but not
+always the same: SMARD still changes a value for about two days. And an hour first stored after
+its correction (in production, every hour up to June 2026) has only the corrected value. The
+model trains on early values too, the live one on the newest; that makes no measurable
+difference (docs/engineering-log.md §15).
 
 Uncertainty. Hourly errors are not independent: every hour of a target day shares one issue
 and one weather run, and weather-forecast errors come in regimes that last several days. The
@@ -490,7 +497,8 @@ def fair_backtest_vs_official(
         raise ValueError(f"the fair backtest replays the D+1 issue; {horizon.name} has none")
     say = progress or (lambda line: log.info("%s", line))
 
-    frame = frame if frame is not None else build_features(engine, output=None)
+    if frame is None:
+        frame = build_features(engine, output=None, early_load=True)
     train, holdout = split_for_backtest(frame, days, as_of)
     train_end = train.index.max()
     model, cols = fit_model(train, horizon, params)

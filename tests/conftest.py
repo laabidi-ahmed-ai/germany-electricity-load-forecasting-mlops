@@ -1,6 +1,6 @@
 """Shared fixtures: env isolation, a fake HTTP session, synthetic SMARD/Open-Meteo payloads,
-the synthetic load / weather / model stand-ins the modelling tests share, and the checks for
-two runs at the same time, which run on SQLite and on Postgres.
+the synthetic load / weather / model stand-ins the modelling tests share, and the checks that
+run on SQLite and on Postgres: two runs at the same time, and the early value of an hour.
 
 No unit test here touches the network. Real-network tests live in
 ``tests/test_integration_network.py`` and carry the ``integration`` marker.
@@ -262,6 +262,40 @@ def check_the_run_that_stores_last_is_the_newest(engine: Engine, load: pd.DataFr
     history = db.read_table(engine, db.LoadActualRevision).sort_values("ingested_at")
     newest = history.groupby("timestamp_utc")["load_mw"].last().reset_index()
     pd.testing.assert_frame_equal(newest, held)
+
+
+# --- The early value of an hour ---
+# SQLite (tests/test_db.py) and Postgres (tests/test_migrations.py) compute an age differently.
+def check_the_early_load(engine: Engine) -> None:
+    """One hour per case of the rule: when each of its values was recorded, and which one is the
+    early value. A second source has other values, recorded at the same times."""
+    cases = [
+        # SMARD changes it on the first day: the last value of the 7 days counts
+        ([("2h", 50_000.0), ("20h", 50_100.0)], 50_100.0),
+        # ... and corrects it ten weeks later: that does not
+        ([("2h", 51_000.0), ("20h", 51_100.0), ("75d", 53_000.0)], 51_100.0),
+        # the limit: exactly 7 days is in time, a minute more is not
+        ([("2h", 52_000.0), ("7d", 52_200.0)], 52_200.0),
+        ([("2h", 53_000.0), ("7d 1min", 53_300.0)], 53_000.0),
+        # first stored after 9 days: the earliest value it has
+        ([("9d", 54_000.0), ("10d", 54_100.0), ("80d", 55_500.0)], 54_000.0),
+    ]
+    # Long ago, so every value is older than a row written now; 7 days on, the clocks changed.
+    hours = pd.date_range("2025-10-20T10:00Z", periods=len(cases), freq="h")
+    for hour, (values, _) in zip(hours, cases, strict=True):
+        for delay, load_mw in values:
+            for source, extra in (("smard", 0.0), ("other", 7_000.0)):
+                row = {"timestamp_utc": hour, "source": source, "load_mw": load_mw + extra}
+                frame = pd.DataFrame([{**row, "ingested_at": hour + pd.Timedelta(delay)}])
+                assert db.store_with_history(engine, db.LoadActual, frame) == (1, 1)
+
+    early = db.read_early_load(engine)
+    assert list(early.columns) == ["timestamp_utc", "load_mw"]
+    assert early["timestamp_utc"].tolist() == list(hours)  # one row per hour, in order
+    assert early["load_mw"].tolist() == [value for _, value in cases]
+    assert db.read_load(engine)["load_mw"].tolist() == [values[-1][1] for values, _ in cases]
+    part = db.read_early_load(engine, start=hours[1], end=hours[3])
+    pd.testing.assert_frame_equal(part, early.iloc[1:4].reset_index(drop=True))
 
 
 # --- Synthetic modelling data shared by the model / serving / monitoring tests ---

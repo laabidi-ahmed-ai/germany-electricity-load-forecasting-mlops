@@ -285,9 +285,10 @@ def test_open_meteo_policy_worst_case() -> None:
     # the forecast's first host: 2 attempts x (5 s connect + 10 s read) + one 1 s wait
     assert OPEN_METEO_PRIMARY_RETRY.worst_case_seconds() == 2 * 15 + 1
     assert forecast_worst_case_seconds() == 31 + 279
-    # the gap scan: a 120 s budget, then one SMARD window (index + 2 week files) of 2 x 15 + 3 s
+    # the gap scan and the late corrections: one 120 s budget, then the longest window that can
+    # still be running, one of the corrections (index + 3 week files), 2 x 15 + 3 s a request
     assert GAP_SCAN_RETRY.worst_case_seconds() == 2 * 15 + 3
-    assert gap_scan_worst_case_seconds() == 120 + 3 * 33
+    assert gap_scan_worst_case_seconds() == 120 + 4 * 33
 
 
 @pytest.mark.parametrize(
@@ -302,8 +303,8 @@ def test_open_meteo_stalls_fit_well_inside_the_job_timeout(
     workflow: str, archive_calls: int, forecast_calls: int
 ) -> None:
     """Every Open-Meteo call stalling until it gives up - for the forecast, on both hosts -
-    plus, where the workflow runs it, the whole gap scan (its SMARD requests too) still
-    leaves half the job's time."""
+    plus, where the workflow runs them, the whole gap scan and the late corrections (their SMARD
+    requests too) still leaves half the job's time."""
     text = (PROJECT_ROOT / ".github" / "workflows" / workflow).read_text(encoding="utf-8")
     (job,) = yaml.safe_load(text)["jobs"].values()
     scans = "--gap-scan" in text
