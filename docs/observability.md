@@ -18,12 +18,13 @@ and `runner:github` (or `runner:local` from a laptop — filter on `runner:githu
 | `job.run` (tag `status:ok|failed`) | every job | 1 per run |
 | `job.failed` | every job | 1 if the run failed (exception or a failed ingest step) |
 | `job.duration_seconds` | every job | run time |
-| `ingest.rows` (tag `step`) | ingest | rows written per step (`smard`, `smard_forecast`, `weather_archive`, `weather_forecast`) |
-| `ingest.dropped_rows` (tag `step`) | ingest | bad rows (a value outside its range) that the step left out of a stored batch; normally 0, at most 3. Every run that reads the same bad row counts it again. With 4 or more, the batch is refused: the step fails and this metric is not sent. The gap scan names its bad rows only in the log (`docs/operations.md`) |
+| `ingest.rows` (tag `step`) | ingest | rows written per step: `smard`, `smard_forecast`, `weather_archive` and `weather_forecast` in every run. The scanning run (02:00 UTC hour) adds `smard_gaps`, `smard_forecast_gaps` and `weather_archive_gaps` (normally 0) and `smard_corrections` (about 4,750, every hour it reads again, changed or not) |
+| `ingest.dropped_rows` (tag `step`) | ingest | bad rows (a value outside its range) that the step left out of a stored batch; normally 0, at most 3. Every run that reads the same bad row counts it again. With 4 or more, the batch is refused: the step fails and this metric is not sent. The gap scan and the late corrections name their bad rows only in the log (`docs/operations.md`) |
 | `ingest.step_failed` (tag `step`) | ingest | 1 if that step failed |
 | `weather.forecast_fallback` (tag `step:weather_forecast`) | ingest | 1 if the weather forecast came from the fallback host (previous-runs-api.open-meteo.com), 0 if from api.open-meteo.com; sent only when the forecast fetch succeeded (`docs/operations.md`) |
 | `weather.forecast_cover_hours` | ingest | hours from now to the newest stored weather-forecast hour; normally just over 47 to 71 (each fetch stores up to 23:00 UTC two days ahead). A failed forecast fetch is only a warning while the stored forecast reaches the end of tomorrow (Berlin), so this is what shows a forecast that keeps failing |
 | `ingest.gap_hours` (tag `step:smard_gaps|smard_forecast_gaps|weather_archive_gaps`) | ingest | missing hours older than the overlap window that the daily gap scan found, before re-fetching them; sent only by the scanning run (02:00 UTC hour). 0 is normal; the same non-zero value every day is a hole the provider cannot fill (`docs/operations.md`) |
+| `ingest.corrected_hours` (tag `step:smard_corrections`) | ingest | hours whose load SMARD had changed (or sent for the first time) since the last read, found by the nightly re-read of the last 200 days without the newest 48 hours; sent only by the scanning run. Expect 0 on most nights, and on the 11th of a month a whole month (672 to 745). A few hours are rare: late changes on six days from October to December 2026. It is sent also when it is 0, but only if every window was read and stored: a day without it means that the step did not run through, and the log says why (`docs/operations.md`) |
 | `data.freshness_hours` | ingest | hours since the newest actual load hour |
 | `weather.archive_age_hours` | ingest | hours since the newest stored weather-archive hour; normally −23 to +1 (archive-api returns rows up to 23:00 UTC of the current day). A failed archive fetch is only a warning up to 24, so this is what shows a real archive outage |
 | `forecast.age_hours` | ingest | hours since the latest model forecast was issued (a watchdog for the forecast job) |
@@ -148,7 +149,8 @@ trigger fires. They are on the dashboard and in the events table. `retrain.cv_ga
 monitor added on them later recovers by itself.
 
 `ingest.dropped_rows` gets no monitor either: the rest of the batch is stored, and later
-runs read the hour again.
+runs read the hour again. Neither does `ingest.corrected_hours`: corrections are normal, and
+the next night reads everything again. Several days without a value are a reason to read the log.
 
 ## Dashboard
 
@@ -163,6 +165,7 @@ widgets (*Add widgets* → type → paste the query in the code editor):
 | Weather archive age (h) | Query Value | `max:germany_load.weather.archive_age_hours{runner:github}` |
 | Weather forecast cover (h) | Query Value | `min:germany_load.weather.forecast_cover_hours{runner:github}` |
 | Gap-scan missing hours | Timeseries (bars) | `max:germany_load.ingest.gap_hours{runner:github} by {step}` |
+| Late load corrections (hours) | Timeseries (bars) | `max:germany_load.ingest.corrected_hours{runner:github}` |
 | Forecast age (h) | Query Value | `max:germany_load.forecast.age_hours{runner:github}` |
 | Forecast deadline margin (h) | Timeseries | `min:germany_load.forecast.deadline_margin_hours{runner:github}` |
 | On-time forecasts (%) | Timeseries | `min:germany_load.forecast.on_time_pct{runner:github} by {window}` |

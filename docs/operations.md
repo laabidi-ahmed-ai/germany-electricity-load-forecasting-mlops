@@ -119,7 +119,7 @@ Any service that can send a scheduled HTTP POST works; these steps use
   - **The first scan in production** may find old holes: the local copy of 17 Sep had none, but the production history has never been scanned. The limits above apply to it as to every scan, so it cannot run long. A large backlog is worked off over a few nights. To see the backlog first without waiting for 02:00 UTC, run it by hand: `python -m src.data.ingest --gap-scan now` (PowerShell, with `$env:DATABASE_URL` set for the session only, as in the other recipes).
   - **`ingest.gap_hours` stays at the same non-zero value day after day.** That is a hole the provider cannot fill, not a bug of ours: it has no value for those hours, or it keeps sending a bad one, which a `bad row` line then shows. The log says `N hour(s) between … and … still missing after re-fetch - the provider has no valid value for them` on every scan. A value that drops to 0 the next day was a hole the scan filled. The serving path bridges at most 3 missing load hours in recent data and the model handles missing weather, so an old provider hole only costs those hours in training. Nothing to do; the daily re-fetch of a permanent hole costs a few requests.
 - **The late corrections of the load** (`smard_corrections`, in the same run, right after the gap scan). SMARD replaces a whole month of load about ten weeks after it ends, and normal runs re-read only 48 hours. So this step reads the load again from 200 days back up to those 48 hours. `load_actual` gets the corrected values, the history keeps the early ones too, and no past score changes (engineering log §15).
-  - **What to read in the log.** The summary line, e.g. `smard_corrections  ok  rows=4752 … 0 new/changed hours; stored 15 of 15 window(s)`, and above it one line for each window with changes, e.g. `smard_corrections: 336 new/changed hours in 2026-08-07 11:00:00+00:00 -> 2026-08-21 10:00:00+00:00`. On most nights expect 0 or a few hours: values that SMARD changed when they were more than 48 hours old. On the 11th of a month expect a whole month, 672 to 745 hours: SMARD replaces it on the 10th, after 10:00 UTC (engineering log §15).
+  - **What to read in the log.** The summary line, e.g. `smard_corrections  ok  rows=4752 … 0 new/changed hours; stored 15 of 15 window(s)`, and above it one line for each window with changes, e.g. `smard_corrections: 336 new/changed hours in 2026-08-07 11:00:00+00:00 -> 2026-08-21 10:00:00+00:00`. On most nights expect 0. On the 11th of a month expect a whole month, 672 to 745 hours: SMARD replaces it on the 10th, after 10:00 UTC. A few hours are rare: from October to December 2026, SMARD changed hours of only six days after the last normal read (engineering log §15).
   - **Limits.** It reads in windows of two weeks, with the same short tries as the gap scan, and starts none after the 2 minutes they share. The newest window comes first, and the others start one further every day, so short nights do not always leave out the same ones. Each window is checked and stored alone. If one fails (a request, 4 or more bad rows, the database), the step is a `warning`, the others are stored, and the job stays green. The next nights read it again.
   - **`ingest.corrected_hours` in Datadog** is the number of changed hours, sent also when it is 0. It is missing if not every window was stored, or if no run started in the 02:00 UTC hour. One day without it needs nothing. After several, read the log of the 02:20 run: if the same window fails every night with `validation` errors, compare its values with smard.de, as for bad rows above.
 - **Weather forecast served by the fallback host.** The forecast request tries api.open-meteo.com twice with short timeouts (5 s connect, 10 s read, 1 s apart: 31 s at most). If both tries fail, it sends the same query to `previous-runs-api.open-meteo.com/v1/forecast` (the `OPEN_METEO_PREVIOUS_RUNS_URL` setting; the same server as archive-api) with the normal policy: six attempts, about 5 minutes at most. The log shows `Open-Meteo forecast: api.open-meteo.com failed (…) - asking previous-runs-api.open-meteo.com instead`, then `… served by previous-runs-api.open-meteo.com (fallback)`. The rows are stored as `source = forecast`, as usual, and the job stays green. When the fallback fails too, the step is a `warning` while the stored forecast reaches the end of tomorrow and red after that (above). Both hosts returned identical values when compared on 17 Nov 2026 (120 hours, all five variables, two cities). That was a one-off comparison, not something Open-Meteo documents, so if the fallback serves for days, compare the two hosts again. Datadog: `germany_load.weather.forecast_fallback` is 1 when the fallback served and 0 when api.open-meteo.com did. It is sent by every run of the ingest, including the refresh step in `forecast` and `monitor-retrain`, but only when the forecast fetch succeeded. A failed fetch shows as a `warning` line in the summary, with `weather.forecast_cover_hours` falling, and as `ingest.step_failed` with `step:weather_forecast` once the step is red.
@@ -1213,12 +1213,12 @@ SELECT has_table_privilege('dashboard_ro', 'load_actual_revision', 'SELECT');
     WHERE ingested_at > '<restore point>';
     ```
 
-    `new_rows` is the growth of one day. It can be at most about 1,800: 37 runs a day with an
-    ingest step, with up to 49 rows each (engineering log §15). Expect clearly fewer, because
-    most runs find changes only since midnight in Berlin. `changed_values` counts only
-    rows whose hour already had a value, and `max_age` is the greatest age at which such an
-    hour still changed. An hour that is stored for the first time counts in neither. Record
-    the numbers in the engineering log, §15, and check that `different_hours` is still 0.
+    `new_rows` is the growth of one day: 518 on the first one, 26 to 27 December 2026
+    (engineering log §15). A run can add at most 50: one for each of the 49 hours it reads
+    again, and one for a new hour. `changed_values` counts only rows whose hour already had a
+    value, and `max_age` is the greatest age at which such an hour still changed. An hour that
+    is stored for the first time counts in neither. Record the numbers in the engineering log,
+    §15, and check that `different_hours` is still 0.
 11. After a day of green jobs, delete the `backup-before-0004` branch.
 
 ### Rollback
@@ -1321,16 +1321,16 @@ GROUP BY 1 ORDER BY 1;
    duration and the number of hours.
 4. Run the SQL again and note the hours per month. Expect every hour of July, August and
    September 2026 (744, 744 and 720), changed by more than 1,000 MW on average. Later months can
-   show some hours too, changed by only a few MW: values that SMARD changed when they were more
-   than 48 hours old, so no normal run read them again. Note their number as well: it shows
-   whether 48 hours are enough. Two or three hours a day would fit engineering log §15.
-   `different_hours` is still 0.
+   show a few hours too, which SMARD changed after the last normal read. Note their number as
+   well: it shows whether 48 hours are enough. On 27 December 2026 there were 23 in October and
+   7 in November. `different_hours` is still 0.
 5. Run the proof again. Every number is the same as in step 2.
 6. Run the step again (the second line of step 3 is enough): `0 new/changed hours`.
 7. Rehearse the way back: run the SQL of *Rollback*, below. Then the first query shows no month
    any more, `different_hours` is 0, and the proof has not changed.
 8. The speed, and only as the last step, because it fills the history with invented values. In the
-   SQL editor, **on `rehearse-corrections` only**:
+   SQL editor, **on `rehearse-corrections` only**, and only once: it stores 172,800 rows. A second
+   run stops with `duplicate key` and changes nothing.
 
    ```sql
    -- ONLY on the rehearsal branch: 40 more values for each hour of the last 180 days.
@@ -1378,7 +1378,7 @@ GROUP BY 1 ORDER BY 1;
 
 5. **The first night.** The step runs in the `ingest` run that starts in the 02:00 UTC hour. The
    next morning, check in its log: the run is green, `smard_corrections  ok`, `stored 15 of 15
-   window(s)`, and about as many hours as in the rehearsal. In Datadog:
+   window(s)`, and about as many hours as in the rehearsal (2,238). In Datadog:
    `germany_load.ingest.corrected_hours`.
 6. **The proof again,** with the same code and the same day as in step 4: the same numbers. Then
    `Remove-Item Env:DATABASE_URL`. Run the SQL: about the same hours per month as in the

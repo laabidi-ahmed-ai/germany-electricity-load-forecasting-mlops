@@ -13,6 +13,7 @@ How good the forecast is, how it was measured, and what the numbers do not show.
 
 - **Same task:** every hour of tomorrow, 00:00–24:00 Berlin time, forecast the day before.
 - **Same hours, same source:** both are scored on exactly the same hours, against the actual load of the same SMARD region (Germany).
+- **Early load values:** SMARD corrects whole months of load about ten weeks after they end. An hour is scored on the last value read within 7 days after it or, if there is none, on the earliest one, so a correction does not change a past score ([engineering log §15](engineering-log.md#15-every-load-value-kept)). For the backtest year, see limit 4 in section 3.
 - **On time only:** my forecast counts only if it was issued by 12:00 Berlin on the day before, when the day-ahead auction closes. A late forecast is stored, and shown while it is the newest one, but never scored.
 - **Two measures:** MAE is the average error in MW, MAPE the average error in %. "Lower" compares MAEs unless it says otherwise.
 
@@ -54,7 +55,7 @@ One model, trained once with the live model's training code on data up to 6 Nove
 1. **One year, one model.** Another year could give another number.
 2. **The official forecast is scored as stored today,** not exactly as it stood at its deadline. Its revisions are kept only since 4 November 2026.
 3. **The replayed weather is older than live.** The archive only offers forecasts about a day older than the ones the live job reads.
-4. **The load is corrected load, and that flatters the model.** SMARD publishes a first value for each hour, then replaces the whole month with corrected values about ten weeks after it ends. For 65 % of the backtest hours (up to June 2026) the stored load is the corrected one, also where the model uses it as an input. A live forecast only has the first values. From migration `0004` on, every load value the system reads is kept, first and later ones ([engineering log §15](engineering-log.md#15-every-load-value-kept)).
+4. **The load is corrected load, and that flatters the model.** SMARD publishes a first value for each hour, then replaces the whole month with corrected values about ten weeks after it ends. For 65 % of the backtest hours (up to June 2026) the stored load is the corrected one, also where the model uses it as an input. A live forecast only has the first values. A new backtest uses the early values from July 2026 on, like the live scores ([engineering log §15](engineering-log.md#15-every-load-value-kept)); for the months before, only the corrected ones exist.
    - I measured the effect where I have both versions, 1 July to 16 September 2026 (measured weather, checked once on 21 December 2026):
 
      | Load used | Model | Official | Model's error is |
@@ -63,7 +64,7 @@ One model, trained once with the live model's training code on data up to 6 Nove
      | First values as inputs, scored on corrected load | 1,609 MW | 1,903 MW | 15.5 % lower |
      | Corrected values everywhere | 1,404 MW | 1,903 MW | 26.2 % lower |
 
-   - So the model wins each time, but by less without the corrected inputs. The effect on the whole year is unknown, because the first values of the earlier months were not kept.
+   - So the model wins each time, but by less without the corrected inputs: the early values are the stricter choice. That is measured only for these weeks, 1 July to mid-September 2026. The effect on the whole year is unknown, because the first values of the earlier months were not kept.
 
 Limit 3 works against the model, limit 4 for it. That is why 22.0 % is neither a lower nor an upper bound for the live result, and why the live record comes first on this page.
 
