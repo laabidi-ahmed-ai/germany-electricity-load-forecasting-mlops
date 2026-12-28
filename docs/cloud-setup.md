@@ -67,7 +67,8 @@ your laptop at the cloud, put the same `DATABASE_URL` in `.env`.
 `dashboard/app.py` reads the same Postgres and renders forecast vs. actuals, the
 head-to-head against the official forecast, drift signals and the retraining timeline.
 It installs only `dashboard/requirements.txt` (Streamlit, plotly, pandas, SQLAlchemy,
-psycopg) - no LightGBM / MLflow / Evidently - so it boots in well under a minute.
+psycopg, at the lock file's versions) - no LightGBM / MLflow / Evidently - so it boots in
+well under a minute.
 
 1. [share.streamlit.io](https://share.streamlit.io) → *New app* → this repository,
    branch `main`, main file path `dashboard/app.py`. Community Cloud picks up the

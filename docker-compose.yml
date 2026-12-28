@@ -12,7 +12,7 @@
 # ---------------------------------------------------------------------------
 services:
   db:
-    image: postgres:16
+    image: postgres:18 # production's major version
     environment:
       POSTGRES_USER: load
       POSTGRES_PASSWORD: load
@@ -20,7 +20,10 @@ services:
     ports:
       - "5432:5432"
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # From version 18 on, the image keeps its data in a folder per version below this one. It
+      # refuses to start on the volume of an older version: `docker compose down -v` deletes that
+      # volume, with the local data in it.
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U load -d load"]
       interval: 10s

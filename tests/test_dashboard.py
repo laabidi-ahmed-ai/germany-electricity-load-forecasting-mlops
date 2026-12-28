@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+from packaging.requirements import Requirement
 from sqlalchemy import delete
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
@@ -1014,7 +1015,7 @@ def test_dashboard_requirements_cover_its_imports() -> None:
     assert not heavy, f"dashboard imports heavy modules: {heavy}"
 
     listed = {
-        line.split(">=")[0].split("[")[0].strip().lower()
+        Requirement(line).name
         for line in (PROJECT_ROOT / "dashboard" / "requirements.txt").read_text().splitlines()
         if line.strip() and not line.startswith("#")
     }

@@ -1,14 +1,19 @@
-"""The lock file (requirements/constraints.txt) must match what the project declares.
+"""The lock file (requirements/constraints.txt) must match what the project declares, and the
+other files with exact versions must match the lock.
 
 Every job installs with `-c requirements/constraints.txt`, so a dependency added to
 pyproject.toml without re-running `make lock`, or a bound changed so that the pinned
 version no longer satisfies it, would make the jobs install something untested (or fail
-to install). These checks are offline: they read the files, they do not resolve anything.
+to install). The Docker image installs requirements/runtime.txt and the public dashboard
+dashboard/requirements.txt. These checks are offline: they read the files, they do not
+resolve anything.
 """
 
 from __future__ import annotations
 
+import re
 import tomllib
+from pathlib import Path
 
 import pytest
 from packaging.requirements import Requirement
@@ -18,40 +23,38 @@ from packaging.version import Version
 from config.settings import PROJECT_ROOT
 
 LOCK = PROJECT_ROOT / "requirements" / "constraints.txt"
+RUNTIME_LOCK = PROJECT_ROOT / "requirements" / "runtime.txt"  # the Docker image's
+PROJECT = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 
 
-def locked_versions() -> dict[str, list[Version]]:
+def entries(path: Path) -> list[str]:
+    """The lines of a requirements or lock file, without comments."""
+    lines = (raw.split("#", 1)[0].strip() for raw in path.read_text(encoding="utf-8").splitlines())
+    return [line for line in lines if line]
+
+
+def locked_versions(path: Path = LOCK) -> dict[str, list[Version]]:
     """Package -> pinned version(s); a package may have one pin per Python version."""
     pins: dict[str, list[Version]] = {}
-    for raw in LOCK.read_text(encoding="utf-8").splitlines():
-        line = raw.split("#", 1)[0].strip()
-        if not line:
-            continue
+    for line in entries(path):
         spec = line.split(";", 1)[0].strip()
-        assert "==" in spec, f"not an exact pin: {raw!r}"
+        assert "==" in spec, f"not an exact pin: {line!r}"
         name, version = spec.split("==", 1)
         pins.setdefault(canonicalize_name(name), []).append(Version(version.strip()))
     return pins
 
 
 def declared() -> list[str]:
-    project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))[
-        "project"
-    ]
-    reqs = list(project["dependencies"])
-    for extra in project["optional-dependencies"].values():
+    reqs = list(PROJECT["dependencies"])
+    for extra in PROJECT["optional-dependencies"].values():
         reqs.extend(extra)
-    ingest = (PROJECT_ROOT / "requirements" / "ingest.txt").read_text(encoding="utf-8")
-    reqs.extend(
-        line.strip()
-        for line in ingest.splitlines()
-        if line.strip() and not line.lstrip().startswith("#")
-    )
+    reqs.extend(entries(PROJECT_ROOT / "requirements" / "ingest.txt"))
     return reqs
 
 
-def test_lock_contains_only_exact_pins() -> None:
-    assert locked_versions()  # parses, and every entry is `name==version`
+@pytest.mark.parametrize("path", [LOCK, RUNTIME_LOCK], ids=lambda p: p.name)
+def test_lock_contains_only_exact_pins(path: Path) -> None:
+    assert locked_versions(path)  # parses, and every entry is `name==version`
 
 
 @pytest.mark.parametrize("requirement", declared())
@@ -63,6 +66,34 @@ def test_every_declared_dependency_is_locked_within_its_bounds(requirement: str)
         assert req.specifier.contains(version, prereleases=True), (
             f"locked {req.name}=={version} violates '{requirement}' - run `make lock`"
         )
+
+
+def test_the_image_gets_the_locked_versions_without_the_development_tools() -> None:
+    """runtime.txt is constraints.txt minus what only the ``dev`` extra needs."""
+    assert set(entries(RUNTIME_LOCK)) < set(entries(LOCK))  # same versions, same markers
+    in_the_image = set(locked_versions(RUNTIME_LOCK))
+    assert not in_the_image & {"pytest", "pytest-cov", "ruff"}
+    needed = {canonicalize_name(Requirement(r).name) for r in PROJECT["dependencies"]}
+    assert needed <= in_the_image
+
+
+def test_make_lock_and_lock_upgrade_write_both_files() -> None:
+    """In this order: the second command takes its versions from the first one's file."""
+    makefile = (PROJECT_ROOT / "Makefile").read_text(encoding="utf-8")
+    for target, option in (("lock", ""), ("lock-upgrade", " --upgrade")):
+        recipe = re.search(rf"^{target}:.*\n((?:\t.*\n)+)", makefile, flags=re.MULTILINE)
+        assert recipe is not None
+        assert recipe[1].split("\n")[:-1] == [f"\t$(LOCK_CMD){option}", "\t$(RUNTIME_LOCK_CMD)"]
+
+
+@pytest.mark.parametrize("requirement", entries(PROJECT_ROOT / "dashboard" / "requirements.txt"))
+def test_the_dashboard_has_the_locked_versions(requirement: str) -> None:
+    """Streamlit Cloud installs dashboard/requirements.txt, not the lock."""
+    req = Requirement(requirement)
+    (locked,) = locked_versions()[canonicalize_name(req.name)]
+    assert str(req.specifier) == f"=={locked}", (
+        f"dashboard/requirements.txt has '{requirement}', the lock {locked} - copy that version"
+    )
 
 
 def test_lock_keeps_the_known_breaking_majors_out() -> None:

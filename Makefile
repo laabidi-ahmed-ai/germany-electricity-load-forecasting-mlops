@@ -8,7 +8,7 @@
 #   make train      train + evaluate, log to MLflow
 #   make serve      run the FastAPI app locally
 #   make dashboard  run the Streamlit dashboard
-#   make lock       re-pin requirements/constraints.txt after editing pyproject.toml
+#   make lock       re-pin both lock files after editing pyproject.toml
 #   make lock-upgrade  move every pin to the newest allowed version (then test!)
 #
 # Works on Linux / macOS / Git Bash on Windows. The venv lives in ./.venv.
@@ -25,9 +25,13 @@ PIP         := $(BIN)/pip
 PY          := $(BIN)/python
 UV          ?= uv
 
-# One lock for every environment: Python 3.11+ on Linux, macOS and Windows (--universal).
+# Two lock files, both for Python 3.11+ on Linux, macOS and Windows (--universal). The second one,
+# for the Docker image, leaves out the development tools and takes its versions from the first (-c).
 LOCK_CMD    := $(UV) pip compile pyproject.toml --extra dev --universal --python-version 3.11 \
                --custom-compile-command "make lock" -o requirements/constraints.txt
+RUNTIME_LOCK_CMD := $(UV) pip compile pyproject.toml -c requirements/constraints.txt \
+               --universal --python-version 3.11 --no-annotate \
+               --custom-compile-command "make lock" -o requirements/runtime.txt
 
 .DEFAULT_GOAL := help
 .PHONY: help setup lock lock-upgrade test test-integration test-all lint format migrate db-status data data-update features train evaluate mlflow-ui register forecast monitor retrain serve dashboard clean
@@ -39,11 +43,13 @@ setup: $(VENV)  ## Create venv and install project + dev deps
 	$(PY) -m pip install --upgrade pip
 	$(PIP) install -e ".[dev]" -c requirements/constraints.txt
 
-lock:  ## Re-pin the lock file after editing pyproject.toml (keeps existing pins)
+lock:  ## Re-pin the lock files after editing pyproject.toml (keeps existing pins)
 	$(LOCK_CMD)
+	$(RUNTIME_LOCK_CMD)
 
 lock-upgrade:  ## Move every pin to the newest version pyproject.toml allows
 	$(LOCK_CMD) --upgrade
+	$(RUNTIME_LOCK_CMD)
 
 $(VENV):
 	$(PYTHON) -m venv $(VENV)

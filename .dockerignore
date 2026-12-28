@@ -13,6 +13,7 @@ tests/
 .env
 .env.*
 !.env.example
+.streamlit/secrets.toml
 *.egg-info/
 build/
 dist/
