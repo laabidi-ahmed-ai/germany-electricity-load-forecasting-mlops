@@ -24,13 +24,14 @@ from config.settings import PROJECT_ROOT
 
 LOCK = PROJECT_ROOT / "requirements" / "constraints.txt"
 RUNTIME_LOCK = PROJECT_ROOT / "requirements" / "runtime.txt"  # the Docker image's
+DASHBOARD = PROJECT_ROOT / "dashboard" / "requirements.txt"  # the public dashboard's
 PROJECT = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]
 
 
 def entries(path: Path) -> list[str]:
-    """The lines of a requirements or lock file, without comments."""
+    """The packages of a requirements or lock file, without comments and options (``-c``)."""
     lines = (raw.split("#", 1)[0].strip() for raw in path.read_text(encoding="utf-8").splitlines())
-    return [line for line in lines if line]
+    return [line for line in lines if line and not line.startswith("-")]
 
 
 def locked_versions(path: Path = LOCK) -> dict[str, list[Version]]:
@@ -86,7 +87,7 @@ def test_make_lock_and_lock_upgrade_write_both_files() -> None:
         assert recipe[1].split("\n")[:-1] == [f"\t$(LOCK_CMD){option}", "\t$(RUNTIME_LOCK_CMD)"]
 
 
-@pytest.mark.parametrize("requirement", entries(PROJECT_ROOT / "dashboard" / "requirements.txt"))
+@pytest.mark.parametrize("requirement", entries(DASHBOARD))
 def test_the_dashboard_has_the_locked_versions(requirement: str) -> None:
     """Streamlit Cloud installs dashboard/requirements.txt, not the lock."""
     req = Requirement(requirement)
@@ -94,6 +95,14 @@ def test_the_dashboard_has_the_locked_versions(requirement: str) -> None:
     assert str(req.specifier) == f"=={locked}", (
         f"dashboard/requirements.txt has '{requirement}', the lock {locked} - copy that version"
     )
+
+
+def test_the_dashboard_locks_what_its_packages_install_in_turn() -> None:
+    """The ``-c`` line, with a path that pip and uv read relative to the file it is in."""
+    lines = [line.strip() for line in DASHBOARD.read_text(encoding="utf-8").splitlines()]
+    options = [line.split() for line in lines if line.startswith("-")]
+    assert options == [["-c", "../requirements/constraints.txt"]]
+    assert (DASHBOARD.parent / options[0][1]).resolve() == LOCK.resolve()
 
 
 def test_lock_keeps_the_known_breaking_majors_out() -> None:

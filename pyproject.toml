@@ -1,5 +1,6 @@
 [build-system]
-requires = ["setuptools>=68", "wheel"]
+# >=77: the first setuptools that reads `license` as plain text (an SPDX name).
+requires = ["setuptools>=77", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -8,7 +9,7 @@ version = "0.1.0"
 description = "End-to-end MLOps system forecasting Germany's day-ahead hourly electricity load (SMARD region DE)."
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 authors = [{ name = "Ahmed Laabidi" }]
 keywords = ["mlops", "forecasting", "time-series", "electricity", "germany"]
 classifiers = [
