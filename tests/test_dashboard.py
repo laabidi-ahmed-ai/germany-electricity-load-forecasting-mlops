@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 from sqlalchemy import delete
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import OperationalError
 
 from config.settings import PROJECT_ROOT
 from dashboard import queries as q
@@ -768,13 +769,17 @@ def test_app_renders_every_panel(seeded: Engine, monkeypatch: pytest.MonkeyPatch
 
 
 def seed_until_now(
-    engine: Engine, model_error_mw: float, *, last_week_error_mw: float | None = None
+    engine: Engine,
+    model_error_mw: float,
+    *,
+    last_week_error_mw: float | None = None,
+    official_error_mw: float = 2_000.0,
 ) -> int:
     """35 days of data ending now, because the page scores up to the real time.
 
-    The official forecast is 2,000 MW off, the model ``model_error_mw`` (in the last 7 days
-    ``last_week_error_mw``). On two days no forecast was on time - one has none, one only a late
-    one - and there both are 20,000 MW off, so counting these hours would show. Returns the
+    The official forecast is ``official_error_mw`` off, the model ``model_error_mw`` (in the last
+    7 days ``last_week_error_mw``). On two days no forecast was on time - one has none, one only a
+    late one - and there both are 20,000 MW off, so counting these hours would show. Returns the
     scored hours of the 30-day window.
     """
     now = pd.Timestamp.now(tz="UTC").floor("h")
@@ -793,7 +798,11 @@ def seed_until_now(
         error[ts > now - pd.Timedelta(days=7)] = last_week_error_mw
     for table, column, values in (
         (db.LoadActual, "load_mw", load),
-        (db.LoadForecastOfficial, "forecast_mw", load + np.where(on_time, 2_000.0, 20_000.0)),
+        (
+            db.LoadForecastOfficial,
+            "forecast_mw",
+            load + np.where(on_time, official_error_mw, 20_000.0),
+        ),
     ):
         rows = pd.DataFrame({"timestamp_utc": ts, column: values, "source": "smard"})
         db.store_with_history(engine, table, rows)
@@ -838,6 +847,19 @@ def test_first_row_compares_both_forecasts_on_the_hours_forecast_on_time(
     assert small_text.startswith("MAPE ")
     assert f" · {n_hours} hours · on time {100 * n_hours / 720:.0f} % · " in small_text
     assert small_text.endswith(f"last 7 days: {last_week} than the official forecast")
+
+
+def test_an_exact_official_forecast_shows_a_dash_instead_of_a_percentage(
+    engine: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """There is no percentage of zero. The division used to leave only an error on the page."""
+    seed_until_now(engine, 1_500.0, official_error_mw=0.0)
+    at = run_app(engine, monkeypatch)
+    assert not at.error
+    assert [m.value for m in at.metric[:2]] == ["1,500 MW", "0 MW"]
+    assert at.metric[0].delta == "– vs official"  # noqa: RUF001
+    assert at.main.caption[0].value.endswith("last 7 days: –")  # noqa: RUF001
+    assert sum("official ahead by – on MAE" in m.value for m in at.markdown) == 2  # noqa: RUF001
 
 
 def test_first_row_judges_nothing_below_a_day_of_scored_hours(
@@ -914,15 +936,44 @@ def test_app_renders_an_empty_database(engine: Engine, monkeypatch: pytest.Monke
     assert any("No model forecast" in i.value for i in at.info)
 
 
-def test_app_reports_an_unreachable_database(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+DB_ERROR = "Could not read the database. Please try again in a few minutes."
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "sqlite:///{folder}/missing/x.db?mode=ro&uri=true",
+        "postgresql://reader:hunter2@ep-secret-host.neon.tech:54x32/db",  # a broken port
+        "ep-secret-host.neon.tech/db",  # not an address at all
+    ],
+    ids=["no-file", "bad-port", "no-url"],
+)
+def test_app_reports_a_wrong_database_address(monkeypatch, tmp_path, url: str) -> None:
     from streamlit.testing.v1 import AppTest
 
-    monkeypatch.setenv(
-        "DATABASE_URL", f"sqlite:///{(tmp_path / 'missing' / 'x.db').as_posix()}?mode=ro&uri=true"
-    )
+    monkeypatch.setenv("DATABASE_URL", url.format(folder=tmp_path.as_posix()))
     at = AppTest.from_file(str(PROJECT_ROOT / "dashboard" / "app.py"), default_timeout=60).run()
     assert not at.exception
-    assert at.error and "Could not read the database" in at.error[0].value
+    assert [e.value for e in at.error] == [DB_ERROR]
+
+
+@pytest.mark.parametrize(
+    "query", ["coverage", "actual_vs_official", "latest_forecast_frame", "monitoring_events"]
+)
+def test_a_database_error_goes_to_the_log_and_not_on_the_page(
+    seeded: Engine, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, query: str
+) -> None:
+    """The page is public, and a database error can name the server."""
+
+    def unreachable(*args, **kwargs):
+        cause = Exception("connection to server at ep-secret-host.neon.tech failed")
+        raise OperationalError("SELECT 1", {}, cause)
+
+    monkeypatch.setattr(q, query, unreachable)
+    at = run_app(seeded, monkeypatch)
+    assert [e.value for e in at.error] == [DB_ERROR]
+    assert not at.metric and not at.subheader  # the message is all there is
+    assert "ep-secret-host" in caplog.text
 
 
 def test_the_page_opens_in_the_light_theme() -> None:

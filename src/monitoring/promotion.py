@@ -149,6 +149,7 @@ from src.monitoring.metrics import (
     improvement_pct,
     latest_on_time_issues,
     model_issues,
+    signed_pct,
 )
 
 log = logging.getLogger(__name__)
@@ -466,7 +467,7 @@ class Comparison:
                 f"{self.n_compared} hours: v{self.new_version} MAE {self.new_mae:,.0f} MW, "
                 f"v{self.previous_version} MAE {self.previous_mae:,.0f} MW (both replayed), "
                 f"official {self.official_mae:,.0f} MW -> new champion "
-                f"{self.improvement_pct:+.1f} % (+ = lower MAE than the previous one)"
+                f"{signed_pct(self.improvement_pct)} (+ = lower MAE than the previous one)"
             )
             diff = "n/a" if self.max_parity_diff_mw is None else f"{self.max_parity_diff_mw:,.3f}"
             lines.append(
@@ -595,8 +596,10 @@ def judge(
     numbers = (
         f"v{c.new_version} MAE {c.new_mae:,.0f} MW vs v{c.previous_version} "
         f"{c.previous_mae:,.0f} MW, both replayed, on the same {c.n_compared} hours "
-        f"({c.improvement_pct:+.1f} %)"
+        f"({signed_pct(c.improvement_pct)})"
     )
+    if c.improvement_pct is None:
+        return INCONCLUSIVE, f"{numbers}: v{c.previous_version} made no error to compare with"
     if c.improvement_pct < -margin_pct:
         return ROLL_BACK, f"{numbers}: worse by more than the {margin_pct:g} % margin"
     return CONFIRMED, f"{numbers}: not worse by more than the {margin_pct:g} % margin"

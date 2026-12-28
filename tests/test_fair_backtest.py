@@ -215,6 +215,13 @@ def test_verdicts_with_enough_blocks_and_input_checks() -> None:
         fb.block_bootstrap_ci(model[:-1], official, blocks)
 
 
+def test_a_row_without_a_percentage_says_n_a() -> None:
+    exact = {"actual_mw": 50_000.0, "official_mw": 50_000.0, fb.NEWEST: 50_400.0}
+    row = fb.score_variant(pd.DataFrame(exact, index=berlin_day("2026-01-15")), fb.NEWEST, n_boot=9)
+    assert row.improvement_pct is None and " n/a " in row.line()
+    assert "-> n/a MAE" in fb._measured_line(row, *berlin_day("2026-01-15")[[0, -1]])
+
+
 def test_autocorrelation_lags_are_calendar_days_even_with_a_missing_day() -> None:
     days = [str(d) for d in pd.date_range("2026-01-05", periods=12).date]
     daily = np.random.default_rng(5).normal(size=len(days))

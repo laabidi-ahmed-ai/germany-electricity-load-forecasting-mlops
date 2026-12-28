@@ -425,6 +425,13 @@ def test_lean_requirements_cover_the_ingest_cli_imports() -> None:
     assert not ({"lightgbm", "mlflow", "evidently", "torch"} & listed)
 
 
+def test_make_setup_upgrades_pip_through_python() -> None:
+    """On Windows, pip.exe cannot replace itself while it runs."""
+    makefile = (PROJECT_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "$(PY) -m pip install --upgrade pip" in makefile
+    assert "$(PIP) install --upgrade pip" not in makefile
+
+
 def test_dockerfile_and_compose_do_not_depend_on_local_mlruns() -> None:
     compose = yaml.safe_load((PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     api = compose["services"]["api"]

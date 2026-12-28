@@ -596,6 +596,12 @@ def test_margin_edges_exactly_five_percent_worse_is_confirmed() -> None:
     )
 
 
+def test_a_previous_champion_that_made_no_error_gives_no_verdict() -> None:
+    """No percentage of zero: on doubt nothing is rolled back."""
+    c = comparison(0.0, previous_mae=0.0, new_mae=900.0, improvement_pct=None)
+    assert judge(c) == promotion.INCONCLUSIVE
+
+
 def test_fewer_than_k_days_is_pending_until_the_wait_limit() -> None:
     few = comparison(-50.0, n_days=6)
     assert judge(few) == promotion.PENDING  # however bad it looks: not yet

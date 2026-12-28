@@ -433,6 +433,37 @@ def test_performance_cli_refuses_fair_weather_without_a_d_plus_1_backtest(
         perf.main(argv)
 
 
+# --- No percentage of zero ---
+def test_one_exact_official_hour_still_gives_a_daily_score() -> None:
+    """A new UTC day starts with one scored hour, so one exact hour is enough."""
+    assert metrics.improvement_pct(2_000.0, 1_500.0) == 25.0
+    assert metrics.improvement_pct(0.0, 400.0) is None and metrics.improvement_pct(0.0, 0.0) is None
+    hour = {"timestamp_utc": [START], "actual_mw": [50_000.0]}
+    aligned = pd.DataFrame({**hour, "model_mw": [50_400.0], "official_mw": [50_000.0]})
+    (day,) = metrics.daily_metrics(aligned).to_dict("records")
+    assert (day["n_hours"], day["model_mae"], day["official_mae"]) == (1, 400.0, 0.0)
+
+
+def test_reports_say_n_a_instead_of_a_percentage_of_zero() -> None:
+    cv = fake_cv(1_500.0, seasonal_naive_24=0.0)
+    assert cv.beats_baselines()["seasonal_naive_24"] == {"beats": False, "improvement_pct": None}
+    assert "vs 0 MW (n/a MAE reduction)" in evaluate.format_report(cv)
+
+    ts = pd.date_range(START, periods=24, freq="h")
+    exact = {"timestamp_utc": ts, "actual_mw": 50_000.0, "official_mw": 50_000.0}
+    aligned = pd.DataFrame({**exact, "model_mw": 50_400.0})
+    backtest = perf.BacktestReport(
+        start=ts[0],
+        end=ts[-1],
+        n_hours=24,
+        train_rows=1,
+        train_end=START,
+        daily=metrics.daily_metrics(aligned),
+        **metrics.score_pair(aligned),
+    )
+    assert "model LOSES TO the official forecast (n/a MAE)" in backtest.summary()
+
+
 # --- Drift ---
 def test_drift_columns_exclude_calendar_and_nowcast_features() -> None:
     frame = feature_frame(
@@ -729,6 +760,25 @@ def test_official_trigger_fires_when_benchmark_is_much_better(engine, cfg) -> No
     assert not d.checks[0].fired  # 1.5 GW noise ~ 2.5% MAPE, under the error threshold
 
 
+def test_official_trigger_fires_when_the_benchmark_made_no_error(engine, cfg) -> None:
+    """There is no percentage then, but any error of the model is over the limit."""
+    load = seed_db(engine, days=60, official_noise=0.0)
+    frame = feature_frame(load)
+    champ = fake_loaded_model(select_features(frame.columns, DAY_AHEAD))
+    d = retrain.evaluate_triggers(
+        engine,
+        champ,
+        cfg,
+        as_of=load["timestamp_utc"].max(),
+        frame=frame,
+        drift_runner=fake_runner(set()),
+    )
+    off = d.checks[1]
+    assert off.fired and off.value is None and "(official exact on every hour)" in off.detail
+    assert "model LOSES TO official (n/a)" in d.performance.summary()
+    assert re.search(r"official +value=n/a", d.summary())
+
+
 def test_official_detail_states_the_hours_it_covers(engine, cfg) -> None:
     """The 30-day label alone hides how few champion hours were scored."""
     load = seed_db(engine, days=60, model_noise=1_500, official_noise=300)
@@ -922,6 +972,24 @@ def test_challenger_kept_when_margin_not_met(engine, cfg) -> None:
     # A dry run's rejection is marked, so it can never count as a real decision.
     dry = retrain.run_champion_challenger(engine, champ, strict, frame=frame, dry_run=True)
     assert dry.decision == "kept (dry-run)"
+
+
+def test_a_champion_that_made_no_error_is_kept(engine, cfg) -> None:
+    load = seed_db(engine, days=60, with_model=False)
+    frame = feature_frame(load)
+
+    class ExactPyfunc:
+        def predict(self, X):
+            return frame.loc[X.index, TARGET].to_numpy()
+
+    champ = fake_loaded_model(
+        select_features(frame.columns, DAY_AHEAD),
+        pyfunc=ExactPyfunc(),
+        train_end=frame.index.max() - pd.Timedelta(days=5),
+    )
+    out = retrain.run_champion_challenger(engine, champ, cfg, frame=frame)
+    assert out.decision == "kept" and out.improvement_pct is None
+    assert "improves MAE by n/a" in out.reason and "improvement n/a" in out.summary()
 
 
 def test_challenger_competes_on_the_champions_horizon(engine, cfg, monkeypatch) -> None:

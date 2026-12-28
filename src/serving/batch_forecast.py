@@ -85,7 +85,13 @@ def run(
 def main(argv: list[str] | None = None) -> int:
     configure_logging()
     p = argparse.ArgumentParser(prog="python -m src.serving.batch_forecast")
-    p.add_argument("--hours", type=int, default=DAY_AHEAD_HOURS)
+    p.add_argument(
+        "--hours",
+        type=int,
+        default=DAY_AHEAD_HOURS,
+        help="hours to forecast, 1 to 24, for a rolling day_ahead champion; a d_plus_1 champion "
+        "always forecasts the whole next day and accepts only the default (24)",
+    )
     p.add_argument(
         "--as-of",
         default=None,

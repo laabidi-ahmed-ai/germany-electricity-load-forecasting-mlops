@@ -53,7 +53,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.dialects import postgresql, sqlite
-from sqlalchemy.engine import Connection, Dialect, Engine
+from sqlalchemy.engine import Connection, Dialect, Engine, make_url
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 from sqlalchemy.sql import ColumnElement, Executable
 from sqlalchemy.types import TypeDecorator
@@ -339,7 +339,8 @@ def get_engine(
     """
     url = normalize_database_url(database_url or get_settings().database_url)
     if url.startswith("sqlite:///") and not url.endswith(":memory:"):
-        Path(url.removeprefix("sqlite:///")).parent.mkdir(parents=True, exist_ok=True)
+        # make_url decodes the path: ``str(engine.url)`` writes "C:/x.db" as "C%3A/x.db".
+        Path(make_url(url).database).parent.mkdir(parents=True, exist_ok=True)
     elif url.startswith("postgresql"):
         # Cloud Postgres (Neon / Supabase) closes idle connections; re-check before use.
         kwargs.setdefault("pool_pre_ping", True)

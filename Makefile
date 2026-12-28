@@ -36,7 +36,7 @@ help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-12s\033[0m %s\n", $$1, $$2}'
 
 setup: $(VENV)  ## Create venv and install project + dev deps
-	$(PIP) install --upgrade pip
+	$(PY) -m pip install --upgrade pip
 	$(PIP) install -e ".[dev]" -c requirements/constraints.txt
 
 lock:  ## Re-pin the lock file after editing pyproject.toml (keeps existing pins)

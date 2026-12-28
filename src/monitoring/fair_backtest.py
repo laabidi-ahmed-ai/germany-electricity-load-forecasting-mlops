@@ -88,7 +88,7 @@ from src.data.weather_client import (
 )
 from src.features.build_features import TARGET, WEATHER_COLUMNS, build_features
 from src.features.horizons import D_PLUS_1, Horizon, target_days
-from src.monitoring.metrics import MIN_WINDOW_HOURS, HeadToHead, score_pair
+from src.monitoring.metrics import MIN_WINDOW_HOURS, HeadToHead, score_pair, signed_pct
 from src.monitoring.performance import read_official, split_for_backtest
 
 log = logging.getLogger(__name__)
@@ -315,7 +315,7 @@ class FairRow(HeadToHead):
             self.label,
             f"{self.model_mae:,.0f} MW / {self.model_mape:.2f} %",
             f"{self.official_mae:,.0f} MW / {self.official_mape:.2f} %",
-            f"{self.improvement_pct:+.1f} %",
+            signed_pct(self.improvement_pct),
             f"[{self.ci.low:+.1f}, {self.ci.high:+.1f}] %",
             f"{self.days_won}/{self.n_days}",
         )
@@ -419,7 +419,7 @@ class FairBacktestReport:
     def _verdict_line(self) -> str:
         h = self.headline
         gain = (
-            f"{h.improvement_pct:+.1f} % MAE, {h.ci.level:.0%} CI "
+            f"{signed_pct(h.improvement_pct)} MAE, {h.ci.level:.0%} CI "
             f"[{h.ci.low:+.1f}, {h.ci.high:+.1f}] % ({h.ci.diff_mw:+,.0f} MW, "
             f"[{h.ci.diff_low:+,.0f}, {h.ci.diff_high:+,.0f}] MW)"
         )
@@ -462,7 +462,7 @@ def _measured_line(row: FairRow, start: pd.Timestamp, end: pd.Timestamp) -> str:
         f"fetched, and again below on exactly the issue-time rows' hours): target days "
         f"{first:%Y-%m-%d} -> {last:%Y-%m-%d}, {row.n_hours:,} hours: model MAE "
         f"{row.model_mae:,.0f} MW / {row.model_mape:.2f} %, official {row.official_mae:,.0f} MW / "
-        f"{row.official_mape:.2f} % -> {row.improvement_pct:+.1f} % MAE "
+        f"{row.official_mape:.2f} % -> {signed_pct(row.improvement_pct)} MAE "
         f"({row.ci.level:.0%} CI [{row.ci.low:+.1f}, {row.ci.high:+.1f}] %, {BLOCK_DAYS}-day "
         f"blocks{note})"
     )
@@ -581,9 +581,9 @@ def fair_backtest_vs_official(
     )
     h = report.headline
     log.info(  # one line: callers print the full summary (performance CLI)
-        "fair backtest: %d hours, model %+.1f %% MAE vs official, %s CI [%+.1f, %+.1f] %%",
+        "fair backtest: %d hours, model %s MAE vs official, %s CI [%+.1f, %+.1f] %%",
         report.n_hours,
-        h.improvement_pct,
+        signed_pct(h.improvement_pct),
         f"{h.ci.level:.0%}",
         h.ci.low,
         h.ci.high,

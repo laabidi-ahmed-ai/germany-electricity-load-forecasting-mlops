@@ -226,6 +226,9 @@ Any service that can send a scheduled HTTP POST works; these steps use
   quotes).
 - **After a push that changes `dashboard/`.** Streamlit → *Manage app* → ⋮ → *Reboot app*,
   then check the page loads (a hot reload can keep an old module in memory).
+- **The dashboard shows "Could not read the database".** The page is public, so it never shows the
+  error itself, which can name the server. The full error is in the app's log: Streamlit →
+  *Manage app*.
 - **Keep the schedules alive.** GitHub disables scheduled workflows in a repository with no
   activity for 60 days; push at least once every two months.
 - **Renew the scheduler token** before it expires (step 1 above, then update the

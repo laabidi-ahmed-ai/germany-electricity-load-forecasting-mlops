@@ -189,9 +189,20 @@ def on_time_counts(status: pd.DataFrame, start: pd.Timestamp, end: pd.Timestamp)
     }
 
 
-def improvement_pct(reference_mae: float, candidate_mae: float) -> float:
-    """How much lower the candidate's MAE is, in % of the reference (+x% = candidate better)."""
+def improvement_pct(reference_mae: float, candidate_mae: float) -> float | None:
+    """How much lower the candidate's MAE is, in % of the reference (+x% = candidate better).
+
+    None if the reference made no error at all, because there is no percentage of zero. One
+    hour is enough for that: a new UTC day starts with a single scored hour.
+    """
+    if reference_mae == 0:
+        return None
     return float((reference_mae - candidate_mae) / reference_mae * 100.0)
+
+
+def signed_pct(improvement: float | None, unit: str = " %") -> str:
+    """An ``improvement_pct`` as text, e.g. ``+12.3 %``; ``n/a`` if there is none."""
+    return "n/a" if improvement is None else f"{improvement:+.1f}{unit}"
 
 
 def score_pair(aligned: pd.DataFrame) -> dict[str, Any]:
@@ -220,7 +231,8 @@ class HeadToHead:
     official_mae: float | None = None
     official_mape: float | None = None
     model_beats_official: bool | None = None
-    improvement_pct: float | None = None  # +x% = model MAE is x% lower than official
+    # +x% = model MAE is x% lower than official; None too if the official MAE is 0
+    improvement_pct: float | None = None
 
 
 @dataclass(kw_only=True)

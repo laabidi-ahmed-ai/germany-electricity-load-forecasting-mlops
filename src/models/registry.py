@@ -43,7 +43,7 @@ from sqlalchemy.engine import Engine
 from config.log import configure_logging
 from config.settings import PROJECT_ROOT
 from src.data import db
-from src.features.horizons import DAY_AHEAD, HORIZONS, Horizon, select_features
+from src.features.horizons import HORIZONS, Horizon, select_features
 from src.models.tracking import DEFAULT_EXPERIMENT, setup_mlflow
 
 log = logging.getLogger(__name__)
@@ -159,6 +159,7 @@ def export_model_version(
     setup_mlflow(experiment)
     client = mlflow.MlflowClient()
     mv = client.get_model_version(name, str(version))
+    horizon = _known_horizon(mv.tags.get("horizon"), f"{name} v{mv.version} (its MLflow tag)")
     local_dir = Path(mlflow.artifacts.download_artifacts(f"models:/{name}/{mv.version}"))
     # The MLmodel file carries the signature; no need to deserialize LightGBM for it.
     mlmodel = mlflow.models.Model.load(str(local_dir))
@@ -170,7 +171,7 @@ def export_model_version(
         "name": name,
         "version": str(mv.version),
         "run_id": mv.run_id,
-        "horizon": mv.tags.get("horizon", DAY_AHEAD.name),
+        "horizon": horizon.name,
         "features": json.dumps(features),
         "train_start": None if train_start is None else train_start.to_pydatetime(),
         "train_end": None if train_end is None else train_end.to_pydatetime(),
@@ -264,7 +265,7 @@ def load_version(
     """Load any exported version from the database, champion or not.
 
     Raises ``LookupError`` when the version has no export (never promoted, or pruned: only
-    the last ``KEEP_EXPORTED_VERSIONS`` are kept).
+    the last ``KEEP_EXPORTED_VERSIONS`` are kept) or a horizon this code does not know.
     """
     row = db.get_model_artifact(engine, name, str(version))
     if row is None:
@@ -282,6 +283,7 @@ def _load_export(row: dict[str, Any], cache_dir: Path) -> LoadedModel:
     name = row["name"]
     if hashlib.sha256(row["bundle"]).hexdigest() != row["bundle_sha256"]:
         raise CorruptBundleError(f"corrupt model bundle for {name} v{row['version']}")
+    horizon = _known_horizon(row["horizon"], f"{name} v{row['version']}")
 
     target = Path(cache_dir) / name / f"v{row['version']}"
     marker = target / CACHE_MARKER
@@ -308,7 +310,7 @@ def _load_export(row: dict[str, Any], cache_dir: Path) -> LoadedModel:
         alias=CHAMPION_ALIAS if row["is_champion"] else None,
         run_id=row["run_id"],
         features=features,
-        horizon=HORIZONS.get(row["horizon"], DAY_AHEAD),
+        horizon=horizon,
         pyfunc=pyfunc,
         train_start=_utc_or_none(row["train_start"]),
         train_end=_utc_or_none(row["train_end"]),
@@ -318,6 +320,14 @@ def _load_export(row: dict[str, Any], cache_dir: Path) -> LoadedModel:
 
 
 # --- helpers ---
+def _known_horizon(horizon: str | None, label: str) -> Horizon:
+    """The horizon a version was trained for. An unknown one is an error, never a default: the
+    model would forecast the wrong hours."""
+    if horizon not in HORIZONS:
+        raise LookupError(f"{label}: unknown horizon {horizon!r} (known: {', '.join(HORIZONS)})")
+    return HORIZONS[horizon]
+
+
 def _features_from_signature(mlmodel: Any, label: str) -> list[str]:
     schema = mlmodel.get_input_schema()
     if schema is None or not schema.input_names():

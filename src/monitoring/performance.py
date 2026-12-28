@@ -50,6 +50,7 @@ from src.monitoring.metrics import (
     model_issues,
     official_accuracy,
     score_pair,
+    signed_pct,
     window_metrics,
     with_model_forecast,
 )
@@ -107,7 +108,7 @@ class PerformanceReport:
             lines.append(
                 f"  {w.window_days:>2}d ({w.n_hours}h): model MAE {w.model_mae:,.0f} MW / "
                 f"{w.model_mape:.2f}%  vs official {w.official_mae:,.0f} MW / "
-                f"{w.official_mape:.2f}%  -> model {verdict} official ({w.improvement_pct:+.1f}%)"
+                f"{w.official_mape:.2f}%  -> model {verdict} official ({signed_pct(w.improvement_pct, '%')})"
                 + punctuality(w)
             )
         for days, m in self.official_only.items():
@@ -172,7 +173,8 @@ class BacktestReport(HeadToHead):
             f"({self.n_hours}h; model trained on {self.train_rows:,} rows up to {self.train_end:%Y-%m-%d}):\n"
             f"  model    MAE {self.model_mae:,.0f} MW / MAPE {self.model_mape:.2f}%\n"
             f"  official MAE {self.official_mae:,.0f} MW / MAPE {self.official_mape:.2f}%\n"
-            f"  -> model {verdict} the official forecast ({self.improvement_pct:+.1f}% MAE); "
+            f"  -> model {verdict} the official forecast "
+            f"({signed_pct(self.improvement_pct, '%')} MAE); "
             f"model wins {days_won}/{len(self.daily)} days"
         )
 
