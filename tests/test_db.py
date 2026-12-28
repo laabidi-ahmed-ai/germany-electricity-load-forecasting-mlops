@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 import pandas as pd
 import pytest
 from sqlalchemy import select
+from sqlalchemy.engine import make_url
 
 from src.data import db
 from tests.conftest import (
@@ -296,6 +297,16 @@ def test_get_engine_creates_sqlite_parent_dir(tmp_path) -> None:
     eng = db.get_engine(f"sqlite:///{path.as_posix()}")
     db.init_db(eng)
     assert path.exists()
+
+
+def test_get_engine_decodes_the_path_of_a_sqlite_url(tmp_path, monkeypatch) -> None:
+    """``str(engine.url)`` writes "C:" as "C%3A" and "(" as "%28": no folder may be called that."""
+    monkeypatch.chdir(tmp_path)  # where a folder "C%3A" would appear
+    path = tmp_path / "data (1)" / "x.db"
+    url = str(make_url(f"sqlite:///{path.as_posix()}"))
+    assert "%28" in url
+    db.init_db(db.get_engine(url))
+    assert path.exists() and [p.name for p in tmp_path.iterdir()] == ["data (1)"]
 
 
 def test_postgres_urls_are_routed_to_psycopg3() -> None:

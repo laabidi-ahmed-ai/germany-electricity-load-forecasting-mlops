@@ -134,7 +134,13 @@ from config.log import configure_logging
 from src.data import db
 from src.data.weather_client import national_average
 from src.features.build_features import TARGET, build_feature_frame
-from src.features.horizons import LOCAL_TZ, Horizon, most_recent_load_lag, select_features
+from src.features.horizons import (
+    LOCAL_TZ,
+    Horizon,
+    most_recent_load_lag,
+    select_features,
+    target_days,
+)
 from src.models import registry
 from src.models.registry import LoadedModel
 from src.monitoring.metrics import (
@@ -143,6 +149,7 @@ from src.monitoring.metrics import (
     improvement_pct,
     latest_on_time_issues,
     model_issues,
+    signed_pct,
 )
 
 log = logging.getLogger(__name__)
@@ -358,11 +365,6 @@ class ReplayRefusedError(ValueError):
     """The two models cannot be compared fairly (horizon, features, training window)."""
 
 
-def target_day(hours: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """The Berlin calendar day (naive midnight) of each UTC hour."""
-    return hours.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
-
-
 def _first_hour_of(days: pd.DatetimeIndex) -> pd.DatetimeIndex:
     """The first UTC hour of each Berlin calendar day."""
     return days.tz_localize(LOCAL_TZ).tz_convert("UTC")
@@ -465,7 +467,7 @@ class Comparison:
                 f"{self.n_compared} hours: v{self.new_version} MAE {self.new_mae:,.0f} MW, "
                 f"v{self.previous_version} MAE {self.previous_mae:,.0f} MW (both replayed), "
                 f"official {self.official_mae:,.0f} MW -> new champion "
-                f"{self.improvement_pct:+.1f} % (+ = lower MAE than the previous one)"
+                f"{signed_pct(self.improvement_pct)} (+ = lower MAE than the previous one)"
             )
             diff = "n/a" if self.max_parity_diff_mw is None else f"{self.max_parity_diff_mw:,.3f}"
             lines.append(
@@ -516,7 +518,7 @@ def compare_on_live_hours(
 
     # The first `days` complete target days: over (their last hour has an actual) and
     # scored for at least MIN_DAY_COVERAGE of their 23, 24 or 25 hours. Shorter days are skipped.
-    day = target_day(pd.DatetimeIndex(hours["timestamp_utc"]))
+    day = target_days(pd.DatetimeIndex(hours["timestamp_utc"]))
     over = _last_hour_of(day) <= base["timestamp_utc"].max()
     scored_per_day = pd.Series(1, index=day[over]).groupby(level=0).size()
     days_over = scored_per_day.index
@@ -594,8 +596,10 @@ def judge(
     numbers = (
         f"v{c.new_version} MAE {c.new_mae:,.0f} MW vs v{c.previous_version} "
         f"{c.previous_mae:,.0f} MW, both replayed, on the same {c.n_compared} hours "
-        f"({c.improvement_pct:+.1f} %)"
+        f"({signed_pct(c.improvement_pct)})"
     )
+    if c.improvement_pct is None:
+        return INCONCLUSIVE, f"{numbers}: v{c.previous_version} made no error to compare with"
     if c.improvement_pct < -margin_pct:
         return ROLL_BACK, f"{numbers}: worse by more than the {margin_pct:g} % margin"
     return CONFIRMED, f"{numbers}: not worse by more than the {margin_pct:g} % margin"

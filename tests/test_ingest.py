@@ -206,7 +206,7 @@ def test_weather_forecast_reports_whether_the_fallback_host_served(engine) -> No
     assert second["weather_forecast"].gauges["weather.forecast_fallback"] == 1
 
 
-# --- archive failures: a warning while the stored archive is fresh (Step 12) ---
+# --- archive failures: a warning while the stored archive is fresh ---
 NOW = pd.Timestamp("2021-04-05T00:00Z")  # the fixture archive ends 2021-04-04T21:00: 3 h old
 
 
@@ -520,7 +520,7 @@ def test_no_forecast_cover_metric_without_forecast_rows(engine) -> None:
     assert "germany_load.weather.forecast_cover_hours" not in names
 
 
-# --- gap scan (Step 12) ---
+# --- gap scan: holes older than the overlap window ---
 # After the backfill, the latest hour is 2021-04-04T21:00 for load and archive alike: the
 # scan looks before 04-02T21:00 (48 h) for load and before 03-28T21:00 (7 d) for weather.
 OLD_HOLE = pd.date_range("2021-03-24T05:00Z", periods=3, freq="h")

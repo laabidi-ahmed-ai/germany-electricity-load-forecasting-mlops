@@ -16,7 +16,7 @@ on:
   workflow_dispatch:
     inputs:
       hours:
-        description: "hours to forecast after the latest actual (1-24)"
+        description: "leave at 24: the d_plus_1 model forecasts all of tomorrow and refuses other values (day_ahead: 1-24)"
         required: false
         default: "24"
       force:

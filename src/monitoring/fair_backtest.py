@@ -34,9 +34,11 @@ for every hour as long as the latency is under 7 h 40 min.
 
 What that means for the result. The live job reads the run of 00 or 03 UTC on the issue day
 (lead 20-43 h); the replay reads runs made at least 48 h before most hours, about a day older.
-The fair result is therefore a *lower* bound for the model, the measured-weather result an
-upper bound, and the live record lies in between. Open-Meteo's Single Runs API would replay the
-exact live run, but it is archived only from 2 April 2026, so it cannot cover a year.
+That works against the model. The load works for it: up to June 2026 only SMARD's corrected
+values exist (below), which no live forecast had. So the fair result is neither a lower nor an
+upper bound for the live one, and the measured-weather result only shows the most that better
+weather could add (docs/results.md §3). Open-Meteo's Single Runs API would replay the exact live
+run, but it is archived only from 2 April 2026, so it cannot cover a year.
 
 No leakage. The model is trained once, exactly as in ``backtest_vs_official``, on rows up to
 ``as_of - days`` with their archive weather (what the live model trains on). A target day is
@@ -85,8 +87,8 @@ from src.data.weather_client import (
     national_average,
 )
 from src.features.build_features import TARGET, WEATHER_COLUMNS, build_features
-from src.features.horizons import D_PLUS_1, LOCAL_TZ, Horizon
-from src.monitoring.metrics import MIN_WINDOW_HOURS, HeadToHead, score_pair
+from src.features.horizons import D_PLUS_1, Horizon, target_days
+from src.monitoring.metrics import MIN_WINDOW_HOURS, HeadToHead, score_pair, signed_pct
 from src.monitoring.performance import read_official, split_for_backtest
 
 log = logging.getLogger(__name__)
@@ -120,11 +122,6 @@ MAX_DROPPED_SHARE = 0.01  # warn when more hours than this lack archived forecas
 
 
 # --- Issue times and which archived forecast each hour may read ---
-def target_days(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """The Berlin calendar day (naive midnight) of each UTC hour: the day its issue targets."""
-    return index.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
-
-
 def issue_times(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
     """05:40 UTC on the day before each hour's Berlin target day."""
     day_before = target_days(index) - pd.Timedelta(days=1)
@@ -318,7 +315,7 @@ class FairRow(HeadToHead):
             self.label,
             f"{self.model_mae:,.0f} MW / {self.model_mape:.2f} %",
             f"{self.official_mae:,.0f} MW / {self.official_mape:.2f} %",
-            f"{self.improvement_pct:+.1f} %",
+            signed_pct(self.improvement_pct),
             f"[{self.ci.low:+.1f}, {self.ci.high:+.1f}] %",
             f"{self.days_won}/{self.n_days}",
         )
@@ -406,8 +403,9 @@ class FairBacktestReport:
             ),
             *(f"  {self.rows[k].line()}" for k in (NEWEST, DAY2, MEASURED)),
             self._verdict_line(),
-            "     bracket: issue-time weather is about a day older than the live job's (a lower "
-            "bound for the model); measured weather is an upper bound",
+            "     neither a lower nor an upper bound for the live result: the weather forecasts are "
+            "about a day older than the live job's (against the model), and up to June 2026 the load "
+            "is SMARD's corrected one (for it)",
             f"  headline hours on _previous_day1: {n_day1:,} of {self.n_hours:,} "
             f"({100 * n_day1 / self.n_hours:.1f} %); all others _previous_day2",
             f"  bootstrap: {h.ci.n_boot:,} resamples of {h.ci.n_blocks} blocks of {BLOCK_DAYS} "
@@ -421,7 +419,7 @@ class FairBacktestReport:
     def _verdict_line(self) -> str:
         h = self.headline
         gain = (
-            f"{h.improvement_pct:+.1f} % MAE, {h.ci.level:.0%} CI "
+            f"{signed_pct(h.improvement_pct)} MAE, {h.ci.level:.0%} CI "
             f"[{h.ci.low:+.1f}, {h.ci.high:+.1f}] % ({h.ci.diff_mw:+,.0f} MW, "
             f"[{h.ci.diff_low:+,.0f}, {h.ci.diff_high:+,.0f}] MW)"
         )
@@ -464,7 +462,7 @@ def _measured_line(row: FairRow, start: pd.Timestamp, end: pd.Timestamp) -> str:
         f"fetched, and again below on exactly the issue-time rows' hours): target days "
         f"{first:%Y-%m-%d} -> {last:%Y-%m-%d}, {row.n_hours:,} hours: model MAE "
         f"{row.model_mae:,.0f} MW / {row.model_mape:.2f} %, official {row.official_mae:,.0f} MW / "
-        f"{row.official_mape:.2f} % -> {row.improvement_pct:+.1f} % MAE "
+        f"{row.official_mape:.2f} % -> {signed_pct(row.improvement_pct)} MAE "
         f"({row.ci.level:.0%} CI [{row.ci.low:+.1f}, {row.ci.high:+.1f}] %, {BLOCK_DAYS}-day "
         f"blocks{note})"
     )
@@ -583,9 +581,9 @@ def fair_backtest_vs_official(
     )
     h = report.headline
     log.info(  # one line: callers print the full summary (performance CLI)
-        "fair backtest: %d hours, model %+.1f %% MAE vs official, %s CI [%+.1f, %+.1f] %%",
+        "fair backtest: %d hours, model %s MAE vs official, %s CI [%+.1f, %+.1f] %%",
         report.n_hours,
-        h.improvement_pct,
+        signed_pct(h.improvement_pct),
         f"{h.ci.level:.0%}",
         h.ci.low,
         h.ci.high,

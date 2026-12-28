@@ -17,7 +17,7 @@ from config.settings import get_settings
 from src.data import db
 from src.features.horizons import DAY_AHEAD, select_features
 from src.models import evaluate, registry, train
-from src.models.baselines import BASELINE_FACTORIES
+from src.models.baselines import baseline_factories
 from tests.conftest import FAST_LGBM, synthetic_frame
 
 
@@ -44,7 +44,7 @@ def env(store, monkeypatch):
         df = store["frame"]
         cv = evaluate.cross_validate(
             df,
-            {**BASELINE_FACTORIES, "lightgbm": train.lightgbm_factory(FAST_LGBM)},
+            {**baseline_factories(DAY_AHEAD), "lightgbm": train.lightgbm_factory(FAST_LGBM)},
             DAY_AHEAD,
             n_splits=2,
             val_hours=24,
@@ -177,6 +177,39 @@ def test_load_version_loads_a_non_champion_export(env, tmp_path) -> None:
         registry.load_version(engine, old, cache_dir=tmp_path)
     with engine.begin() as conn:  # restore
         conn.execute(update(db.ModelArtifact).where(*where).values(bundle_sha256=good))
+
+
+def test_an_export_with_an_unknown_horizon_is_refused_and_the_others_load(env, tmp_path) -> None:
+    """It used to count as day_ahead, so the model would have forecast the wrong hours."""
+    from sqlalchemy import delete
+
+    engine = env["engine"]
+    champion = registry.champion_record(engine)
+    row = {**champion, "version": "9001", "horizon": "weekly", "is_champion": False}
+    db.store_model_artifact(engine, **row)
+    with pytest.raises(LookupError, match=r"v9001: unknown horizon 'weekly' \(known: day_ahead,"):
+        registry.load_version(engine, "9001", cache_dir=tmp_path)
+    loaded = registry.load_champion(engine, cache_dir=tmp_path)
+    assert loaded.version == champion["version"] and loaded.horizon == DAY_AHEAD
+    with engine.begin() as conn:  # restore
+        conn.execute(delete(db.ModelArtifact).where(db.ModelArtifact.version == "9001"))
+
+
+@pytest.mark.parametrize("tag", [None, "weekly"])
+def test_promote_refuses_a_version_without_a_known_horizon(env, tag) -> None:
+    import mlflow
+
+    engine, name = env["engine"], registry.REGISTERED_MODEL_NAME
+    before, alias_before = registry.champion_record(engine)["version"], alias_version()
+    mv = registry.register_run_model(env["run_id"])
+    if tag is None:
+        mlflow.MlflowClient().delete_model_version_tag(name, mv.version, "horizon")
+    else:
+        mlflow.MlflowClient().set_model_version_tag(name, mv.version, "horizon", tag)
+    with pytest.raises(LookupError, match=f"unknown horizon {tag!r}"):
+        registry.promote(mv.version, engine=engine)
+    assert db.get_model_artifact(engine, name, str(mv.version)) is None  # not exported
+    assert registry.champion_record(engine)["version"] == before and alias_version() == alias_before
 
 
 def test_the_cache_never_serves_another_registrys_version(env, tmp_path) -> None:

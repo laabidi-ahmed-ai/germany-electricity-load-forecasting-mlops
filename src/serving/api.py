@@ -2,11 +2,13 @@
 
 * ``GET /health``          - liveness, which champion is loaded, data freshness, and
                              ``status`` = ``ok`` | ``degraded`` with short ``reasons``
-* ``GET /forecast``        - compute the day-ahead forecast now with the champion
-                             and the training feature pipeline (``?hours=24``)
-* ``GET /forecast/latest`` - the most recently issued batch forecast from the DB
-                             (instant; what the dashboard reads), described by the model
-                             that issued it
+* ``GET /forecast``        - compute the forecast now with the champion and the training
+                             feature pipeline. ``?hours=1`` to ``24`` is a choice only for a
+                             rolling champion (``day_ahead``): the current one forecasts all
+                             of tomorrow, so any value but 24 gets a 422
+* ``GET /forecast/latest`` - the most recently issued batch forecast from the DB (instant),
+                             described by the model that issued it. The dashboard shows the
+                             same forecast, but reads the database itself, not this API
 
 The champion is loaded at startup from the database export (``model_artifacts``, see
 ``src.models.registry``), so the API needs only ``DATABASE_URL``. It then follows the
@@ -50,7 +52,12 @@ from src.data import db
 from src.data.db import SOURCE_SMARD
 from src.data.weather_client import WeatherClient
 from src.models.registry import CorruptBundleError, LoadedModel, load_champion
-from src.serving.forecast import DAY_AHEAD_HOURS, NoDataError, make_day_ahead_forecast
+from src.serving.forecast import (
+    DAY_AHEAD_HOURS,
+    HoursError,
+    NoDataError,
+    make_day_ahead_forecast,
+)
 
 log = logging.getLogger(__name__)
 
@@ -419,7 +426,13 @@ def create_app(
 
     @app.get("/forecast", response_model=ForecastResponse)
     def forecast(
-        hours: int = Query(DAY_AHEAD_HOURS, ge=1, le=DAY_AHEAD_HOURS),
+        hours: int = Query(
+            DAY_AHEAD_HOURS,
+            ge=1,
+            le=DAY_AHEAD_HOURS,
+            description="How many hours to forecast. Only a rolling day_ahead model accepts "
+            "another value than 24; a d_plus_1 model always forecasts the whole next day.",
+        ),
         state: AppState = Depends(get_state),
     ) -> ForecastResponse:
         model = state.served.model  # one read: the whole request uses this model
@@ -427,6 +440,8 @@ def create_app(
             result = make_day_ahead_forecast(
                 state.engine, model, weather_client=state.weather_client, hours=hours
             )
+        except HoursError as err:
+            raise HTTPException(status_code=422, detail=str(err)) from err
         except NoDataError as err:
             raise HTTPException(status_code=503, detail=str(err)) from err
         return ForecastResponse(

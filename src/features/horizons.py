@@ -1,18 +1,15 @@
 """Horizon-aware feature selection: which columns a model may see for a given lead time.
 
 Day-ahead: the forecast for every hour of day D+1 is issued once day D is complete,
-so for a target hour t on D+1 the load is known only up to t-24h (for 00:00) and
-t-47h (for 23:00). We use the standard simplification of a fixed 24-hour
-information cutoff: a load-derived feature is day-ahead valid only if the most
-recent observation it uses is at least 24 hours before t.
+so for a target hour t on D+1 the newest known load is t-1h (for 00:00) to t-24h
+(for 23:00). We use the standard simplification of a fixed 24-hour information
+cutoff: a load-derived feature is day-ahead valid only if the most recent
+observation it uses is at least 24 hours before t.
 
 For the frame built in ``build_features`` that means:
 
 * ``load_lag_24 / 48 / 168``            -> valid
 * ``load_lag_1``                        -> excluded (unobserved at issue time)
-* ``load_roll_*_24`` and ``load_roll_*_168`` -> excluded: both windows end at t-1,
-  so they contain the unobserved last 24 hours (the 168h window is long, but its
-  most recent value is not)
 * calendar features                     -> always valid (known for any future hour)
 * weather features                      -> valid; at serving time they are weather
   forecasts for t, which is a train/serve skew (forecast error), not leakage
@@ -29,7 +26,8 @@ Nowcast (a possible future model): information cutoff of 1 hour, the full featur
 set is valid.
 
 The frame keeps every column; selection happens here, by column-name contract:
-``load_lag_{k}`` and ``load_roll_{stat}_{w}`` are the load-derived names.
+``load_lag_{k}`` is the only load-derived name. Any other ``load_`` column (a new feature
+without a rule here, or one from an old features file) is excluded for every horizon.
 
 Each horizon also sets the deadline by which a forecast must be issued to be scored
 (``Horizon.issue_deadline``): for D+1, 12:00 Berlin on the day before the target day - the
@@ -50,12 +48,13 @@ LOCAL_TZ = "Europe/Berlin"  # calendar features, the D+1 target day and its issu
 AUCTION_CLOSE_HOUR = 12
 
 _LAG_RE = re.compile(r"^load_lag_(\d+)$")
-_ROLL_RE = re.compile(r"^load_roll_[a-z]+_(\d+)$")
-
-# Rolling windows in ``build_features`` end at t-1 (computed on ``load.shift(1)``).
-_ROLLING_MOST_RECENT_LAG = 1
 
 Times = TypeVar("Times", pd.Timestamp, pd.DatetimeIndex, pd.Series)
+
+
+def target_days(hours: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """The Berlin calendar day (naive midnight) of each UTC hour: the day a D+1 issue targets."""
+    return hours.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
 
 
 @dataclass(frozen=True)
@@ -90,8 +89,8 @@ class Horizon:
             return pd.Series(deadline, index=target.index, name=target.name)
         if isinstance(target, pd.Timestamp):
             return self.issue_deadline(pd.DatetimeIndex([target]))[0]
-        local_day = target.tz_convert(LOCAL_TZ).tz_localize(None).normalize()  # wall-clock dates
-        noon_before = local_day - pd.Timedelta(days=1) + pd.Timedelta(hours=AUCTION_CLOSE_HOUR)
+        day_before = target_days(target) - pd.Timedelta(days=1)
+        noon_before = day_before + pd.Timedelta(hours=AUCTION_CLOSE_HOUR)
         return noon_before.tz_localize(LOCAL_TZ).tz_convert("UTC")  # noon is never ambiguous
 
 
@@ -106,8 +105,8 @@ def most_recent_load_lag(column: str) -> int | None:
     """Age (hours) of the newest load value a feature uses; None for non-load features."""
     if m := _LAG_RE.match(column):
         return int(m.group(1))
-    if _ROLL_RE.match(column):
-        return _ROLLING_MOST_RECENT_LAG
+    if column.startswith("load_") and column != "load_mw":
+        return 0  # an unknown load feature may contain the target hour itself
     return None
 
 

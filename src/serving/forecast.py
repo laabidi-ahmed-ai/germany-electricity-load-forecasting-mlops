@@ -71,6 +71,10 @@ class NoDataError(RuntimeError):
     """Raised when the database lacks the actual load needed to build features."""
 
 
+class HoursError(ValueError):
+    """Raised when the model cannot forecast the requested number of hours."""
+
+
 @dataclass
 class ForecastResult:
     issued_at: pd.Timestamp
@@ -127,7 +131,7 @@ def fill_short_gaps(
 def forecast_window(last_actual: pd.Timestamp, hours: int = DAY_AHEAD_HOURS) -> pd.DatetimeIndex:
     """Target hours ``(last_actual, last_actual + hours]``; capped at the horizon cutoff."""
     if hours < 1 or hours > DAY_AHEAD.min_lag_hours:
-        raise ValueError(
+        raise HoursError(
             f"hours must be in [1, {DAY_AHEAD.min_lag_hours}] for an honest day-ahead forecast"
         )
     start = last_actual + pd.Timedelta(hours=1)
@@ -154,13 +158,19 @@ def target_window(
     issued: pd.Timestamp,
     hours: int = DAY_AHEAD_HOURS,
 ) -> pd.DatetimeIndex:
-    """The hours to forecast for ``horizon`` (``hours`` only applies to rolling horizons).
+    """The hours to forecast for ``horizon``.
 
-    A calendar-day horizon targets the local day after the issue date, and refuses when
-    the latest actual is so old that the last target hour falls beyond its cutoff.
+    A rolling horizon takes the next ``hours``. A calendar-day horizon targets the whole local
+    day after the issue date: it refuses any ``hours`` but the default, which it does not use,
+    and a latest actual so old that the last target hour falls beyond its cutoff.
     """
     if not horizon.calendar_day:
         return forecast_window(last_actual, hours)
+    if hours != DAY_AHEAD_HOURS:
+        raise HoursError(
+            f"hours={hours} is not possible: a {horizon.name} model always forecasts the whole "
+            f"next day (leave hours out, or at {DAY_AHEAD_HOURS})"
+        )
     issue_date = db.to_utc(issued).tz_convert(LOCAL_TZ).date()  # dates, not +24h: DST-safe
     target = calendar_day_window(pd.Timestamp(issue_date) + pd.Timedelta(days=1))
     lead = (target.max() - last_actual) / pd.Timedelta(hours=1)
@@ -302,7 +312,8 @@ def make_day_ahead_forecast(
     hours: int = DAY_AHEAD_HOURS,
     as_of: pd.Timestamp | None = None,
 ) -> ForecastResult:
-    """Forecast the champion's horizon; ``hours`` only applies to the rolling day-ahead one."""
+    """Forecast the champion's horizon; ``hours`` is a choice only for the rolling day-ahead one
+    (``target_window``)."""
     served, last_actual, weather = build_serving_features(
         engine, weather_client=weather_client, horizon=model.horizon, hours=hours, as_of=as_of
     )

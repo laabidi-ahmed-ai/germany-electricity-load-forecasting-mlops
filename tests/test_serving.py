@@ -155,17 +155,13 @@ def test_served_features_never_contain_information_after_the_cutoff(seeded) -> N
 
 
 def test_nowcast_only_features_are_nan_for_the_served_hours(seeded) -> None:
-    """lag_1 / rolling stats of the target hours depend on unobserved load -> NaN, never used."""
+    """lag_1 of the target hours depends on unobserved load -> NaN, never used."""
     served, _, _ = build_serving_features(seeded, as_of="2024-01-20T23:00Z")
     nowcast_only = set(select_features(served.columns, NOWCAST)) - set(
         select_features(served.columns, DAY_AHEAD)
     )
-    assert "load_lag_1" in nowcast_only
+    assert nowcast_only == {"load_lag_1"}
     assert served.loc[served.index[1:], "load_lag_1"].isna().all()  # only hour 1 has lag_1
-    last = served.loc[served.index[-1]]
-    assert last[["load_lag_1", *[c for c in nowcast_only if c.endswith("_24")]]].isna().all()
-    # (168h rolling stats still compute - min_periods is 75% of the window - but they
-    # contain unobserved hours and are excluded for day-ahead just the same.)
 
 
 def _delete_load_hours(engine, start: str, hours: int) -> pd.DatetimeIndex:
@@ -230,6 +226,15 @@ def test_d_plus_1_targets_tomorrow_and_refuses_stale_actuals() -> None:
     # Actuals ending 50 h before the last target hour: lag_48 cannot cover the whole day.
     with pytest.raises(NoDataError, match="beyond the 48h cutoff of d_plus_1"):
         target_window(D_PLUS_1, pd.Timestamp("2024-10-25T20:00Z"), issued)
+
+
+@pytest.mark.parametrize("hours", [0, 1, 23, 25, 999])
+def test_d_plus_1_refuses_any_hours_but_the_default(hours: int) -> None:
+    """It always forecasts the whole next day, so any other number was silently ignored."""
+    latest, issued = pd.Timestamp("2024-10-26T03:00Z"), pd.Timestamp("2024-10-26T05:40Z")
+    assert len(target_window(D_PLUS_1, latest, issued, hours=24)) == 25  # all of that Sunday
+    with pytest.raises(ValueError, match=f"hours={hours} is not possible: a d_plus_1 model"):
+        target_window(D_PLUS_1, latest, issued, hours=hours)
 
 
 def test_d_plus_1_forecast_covers_the_next_local_day_without_the_24h_lag(seeded) -> None:
@@ -579,6 +584,14 @@ def test_batch_cli_dry_run_and_write(
     assert db.count_rows(seeded, db.LoadForecastModelWeather) == 12 * len(CITIES)
 
 
+def test_batch_refuses_other_hours_for_a_d_plus_1_champion(seeded, monkeypatch) -> None:
+    model = fake_loaded_model(["load_lag_48"], horizon=D_PLUS_1)
+    monkeypatch.setattr(batch_forecast, "load_champion", lambda engine: model)
+    with pytest.raises(ValueError, match="hours=12 is not possible"):
+        batch_forecast.main(["--database-url", str(seeded.url), "--hours", "12"])
+    assert db.count_rows(seeded, db.LoadForecastModel) == 0
+
+
 def test_batch_refuses_to_store_an_as_of_replay(
     seeded, day_ahead_features, monkeypatch, capsys
 ) -> None:
@@ -634,7 +647,8 @@ def test_a_retry_makes_the_forecast_after_a_failed_run(seeded, monkeypatch, caps
     now = pd.Timestamp.now(tz="UTC").floor("h")  # D+1 targets tomorrow, seen from the real clock
     monkeypatch.setattr(batch_forecast, "load_champion", lambda engine: model)
     monkeypatch.setattr(batch_forecast, "WeatherClient", lambda: FakeWeatherClient(now))
-    scheduled_run = ["--database-url", str(seeded.url), "--once-per-day"]
+    # as .github/workflows/forecast.yml calls it
+    scheduled_run = ["--database-url", str(seeded.url), "--hours", "24", "--once-per-day"]
 
     ts = pd.date_range(end=now, periods=24 * 12, freq="h")
     load = pd.DataFrame({"timestamp_utc": ts, TARGET: load_curve(len(ts)), "source": "smard"})
@@ -1025,6 +1039,20 @@ def test_forecast_endpoint_hours_param(client) -> None:
     assert len(client.get("/forecast", params={"hours": 6}).json()["forecast"]) == 6
     assert client.get("/forecast", params={"hours": 25}).status_code == 422
     assert client.get("/forecast", params={"hours": 0}).status_code == 422
+
+
+def test_forecast_endpoint_refuses_other_hours_for_a_d_plus_1_champion(
+    served, seeded, day_ahead_features
+) -> None:
+    d1_features = select_features(day_ahead_features, D_PLUS_1)
+    promote(seeded, "8", d1_features, sha="8" * 64, horizon="d_plus_1")
+    served.after_ttl()
+    r = served.get("/forecast", params={"hours": 6})
+    assert r.status_code == 422
+    assert "a d_plus_1 model always forecasts the whole next day" in r.json()["detail"]
+    # The default gets past this check, named or not: 503 because the stored load is old.
+    assert served.get("/forecast", params={"hours": 24}).status_code == 503
+    assert served.get("/forecast").status_code == 503
 
 
 def test_forecast_latest_404_then_serves_batch_output(served, seeded, day_ahead_features) -> None:

@@ -18,7 +18,13 @@ from src.data import _http, db
 from src.data import weather_client as wc
 from src.data.weather_client import GERMAN_CITIES, WeatherClient
 from src.features.build_features import TARGET, WEATHER_COLUMNS, build_feature_frame
-from src.features.horizons import D_PLUS_1, DAY_AHEAD, most_recent_load_lag, select_features
+from src.features.horizons import (
+    D_PLUS_1,
+    DAY_AHEAD,
+    most_recent_load_lag,
+    select_features,
+    target_days,
+)
 from src.models import train as train_mod
 from src.monitoring import fair_backtest as fb
 from src.monitoring import performance as perf
@@ -140,7 +146,7 @@ def test_blocks_are_whole_weeks_of_berlin_target_days() -> None:
         np.concatenate([berlin_day(d) for d in pd.date_range("2026-03-20", "2026-04-12").date])
     )  # 24 days, including the 23-hour 29 March
     blocks = fb.target_day_blocks(hours)
-    days = fb.target_days(hours)
+    days = target_days(hours)
     per_day = pd.Series(blocks).groupby(days).nunique()
     assert (per_day == 1).all()  # a target day is never split
     days_per_block = pd.Series(days).groupby(blocks).nunique()
@@ -207,6 +213,13 @@ def test_verdicts_with_enough_blocks_and_input_checks() -> None:
     model, official, blocks = blocks_with_gains(10, 30)
     with pytest.raises(ValueError, match="equally long"):
         fb.block_bootstrap_ci(model[:-1], official, blocks)
+
+
+def test_a_row_without_a_percentage_says_n_a() -> None:
+    exact = {"actual_mw": 50_000.0, "official_mw": 50_000.0, fb.NEWEST: 50_400.0}
+    row = fb.score_variant(pd.DataFrame(exact, index=berlin_day("2026-01-15")), fb.NEWEST, n_boot=9)
+    assert row.improvement_pct is None and " n/a " in row.line()
+    assert "-> n/a MAE" in fb._measured_line(row, *berlin_day("2026-01-15")[[0, -1]])
 
 
 def test_autocorrelation_lags_are_calendar_days_even_with_a_missing_day() -> None:
@@ -316,8 +329,9 @@ def test_the_three_rows_score_the_same_hours(engine) -> None:
     assert len(report.autocorr) == fb.AUTOCORR_LAGS
 
     text_out = report.summary()
-    for needle in ("Fair backtest", "95% CI", "bracket", "seed 0", "1-day blocks", "lags 1-7"):
+    for needle in ("Fair backtest", "95% CI", "seed 0", "1-day blocks", "lags 1-7"):
         assert needle in text_out
+    assert "neither a lower nor an upper bound for the live result" in text_out
     # 14 target days are 2 blocks of 7: the summary must not give a verdict.
     assert report.headline.ci.n_blocks == 2
     assert f"-> {fb.TOO_FEW_BLOCKS}" in text_out and "no verdict" in text_out

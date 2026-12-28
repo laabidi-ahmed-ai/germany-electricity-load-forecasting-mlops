@@ -8,8 +8,6 @@ import pytest
 
 from src.features.build_features import (
     LAG_HOURS,
-    ROLLING_STATS,
-    ROLLING_WINDOWS,
     WEATHER_COLUMNS,
     build_feature_frame,
     feature_columns,
@@ -23,6 +21,7 @@ from src.features.horizons import (
     excluded_features,
     most_recent_load_lag,
     select_features,
+    target_days,
 )
 
 
@@ -36,8 +35,6 @@ def frame() -> pd.DataFrame:
 def test_most_recent_load_lag_parses_the_naming_contract() -> None:
     assert most_recent_load_lag("load_lag_1") == 1
     assert most_recent_load_lag("load_lag_168") == 168
-    assert most_recent_load_lag("load_roll_mean_24") == 1  # window ends at t-1
-    assert most_recent_load_lag("load_roll_std_168") == 1
     assert most_recent_load_lag("hour") is None
     assert most_recent_load_lag("temperature_2m_de_avg") is None
     assert most_recent_load_lag("load_mw") is None
@@ -49,10 +46,7 @@ def test_day_ahead_keeps_only_lags_of_24h_or_more(frame) -> None:
 
     assert "load_mw" not in kept and "load_mw" not in dropped
     assert {"load_lag_24", "load_lag_48", "load_lag_168"} <= set(kept)
-    assert "load_lag_1" in dropped
-    for w in ROLLING_WINDOWS:
-        for s in ROLLING_STATS:
-            assert f"load_roll_{s}_{w}" in dropped
+    assert dropped == ["load_lag_1"]
     # Calendar + weather are always available.
     for col in ("hour", "day_of_week", "is_holiday", "hour_sin", "month_cos", *WEATHER_COLUMNS):
         assert col in kept
@@ -73,13 +67,21 @@ def test_nowcast_uses_the_full_feature_set(frame) -> None:
 
 
 def test_selection_preserves_order_and_is_generic() -> None:
-    cols = ["load_mw", "hour", "load_lag_1", "load_lag_24", "x", "load_roll_min_24"]
+    cols = ["load_mw", "hour", "load_lag_1", "load_lag_24", "x"]
     assert select_features(cols, DAY_AHEAD) == ["hour", "load_lag_24", "x"]
     two_day = Horizon("two_day", min_lag_hours=48)
     assert select_features(["load_lag_24", "load_lag_48", "load_lag_168"], two_day) == [
         "load_lag_48",
         "load_lag_168",
     ]
+
+
+def test_a_load_column_without_a_rule_is_never_a_model_input() -> None:
+    """A new load feature, or one from an old features file, must not count as always known."""
+    cols = ["load_lag_168", "load_mean_24", "hour"]
+    for horizon in HORIZONS.values():
+        assert select_features(cols, horizon) == ["load_lag_168", "hour"]
+        assert excluded_features(cols, horizon) == ["load_mean_24"]
 
 
 def test_registry_and_constants() -> None:
@@ -105,6 +107,15 @@ def local_day(day: str) -> pd.DatetimeIndex:
     start = pd.Timestamp(day).tz_localize("Europe/Berlin")
     end = (pd.Timestamp(day) + pd.Timedelta(days=1)).tz_localize("Europe/Berlin")
     return pd.date_range(start, end, freq="h", inclusive="left").tz_convert("UTC")
+
+
+@pytest.mark.parametrize(
+    ("day", "n_hours"), [("2026-03-29", 23), ("2026-07-15", 24), ("2026-10-25", 25)]
+)
+def test_target_days_are_berlin_days_of_23_24_or_25_hours(day: str, n_hours: int) -> None:
+    hours = local_day(day)
+    around = hours.union([hours[0] - pd.Timedelta(hours=1), hours[-1] + pd.Timedelta(hours=1)])
+    assert list(target_days(around) == pd.Timestamp(day)) == [False, *[True] * n_hours, False]
 
 
 @pytest.mark.parametrize(

@@ -76,7 +76,7 @@ from src.models.tracking import DEFAULT_EXPERIMENT, setup_mlflow
 from src.monitoring import drift as drift_mod
 from src.monitoring import performance as perf_mod
 from src.monitoring import promotion
-from src.monitoring.metrics import WindowMetrics, compute_metrics, improvement_pct
+from src.monitoring.metrics import WindowMetrics, compute_metrics, improvement_pct, signed_pct
 from src.observability import JobMetrics, job_metrics
 
 log = logging.getLogger(__name__)
@@ -242,18 +242,22 @@ def evaluate_triggers(
 
     w_off = perf.window(cfg.official_window_days)
     if w_off is not None and w_off.judged:
-        gap = -w_off.improvement_pct  # +x% = official is x% better than the model
-        leader = "official" if gap > 0 else "model"
+        if w_off.improvement_pct is None:
+            # The official forecast made no error: any error of the model is over the limit.
+            gap, fired, leader = None, w_off.model_mae > 0, "official exact on every hour"
+        else:
+            gap = -w_off.improvement_pct  # +x% = official is x% better than the model
+            fired = gap > cfg.official_gap_pct
+            leader = f"{'official' if gap > 0 else 'model'} better by {abs(gap):.1f}%"
         checks.append(
             Check(
                 "official",
-                fired=gap > cfg.official_gap_pct,
+                fired=fired,
                 value=gap,
                 threshold=cfg.official_gap_pct,
                 detail=(
                     f"{cfg.official_window_days}d: model MAE {w_off.model_mae:,.0f} vs official "
-                    f"{w_off.official_mae:,.0f} MW over {w_off.n_hours}h "
-                    f"({leader} better by {abs(gap):.1f}%)"
+                    f"{w_off.official_mae:,.0f} MW over {w_off.n_hours}h ({leader})"
                 ),
             )
         )
@@ -335,7 +339,7 @@ class ChallengerOutcome:
                 f"  holdout {self.holdout_start:%Y-%m-%d} -> {self.holdout_end:%Y-%m-%d} "
                 f"({self.holdout_hours}h): champion v{self.champion_version} MAE {self.champion_mae:,.0f} "
                 f"({self.champion_mape:.2f}%) vs challenger MAE {self.challenger_mae:,.0f} "
-                f"({self.challenger_mape:.2f}%) -> improvement {self.improvement_pct:+.1f}%"
+                f"({self.challenger_mape:.2f}%) -> improvement {signed_pct(self.improvement_pct, '%')}"
             )
         if self.cv_mae:
             maes = ", ".join(f"{m} {v:,.0f}" for m, v in self.cv_mae.items())
@@ -413,9 +417,12 @@ def run_champion_challenger(
         triggers=triggers or [],
     )
     suffix = " (dry-run)" if dry_run else ""  # a dry run's decision never counts as a real one
-    if improvement < cfg.min_improvement_pct:
+    if improvement is None or improvement < cfg.min_improvement_pct:  # None: an exact champion
         outcome.decision = f"{db.DECISION_KEPT}{suffix}"
-        outcome.reason = f"challenger improves MAE by {improvement:+.1f}% < required {cfg.min_improvement_pct}% margin"
+        outcome.reason = (
+            f"challenger improves MAE by {signed_pct(improvement, '%')} "
+            f"< required {cfg.min_improvement_pct}% margin"
+        )
         return outcome
     margin = f"challenger beats champion by {improvement:+.1f}% (>= {cfg.min_improvement_pct}%)"
 
@@ -566,10 +573,11 @@ def log_decision(
                     "challenger_holdout_mae": outcome.challenger_mae,
                     "champion_holdout_mape": outcome.champion_mape,
                     "challenger_holdout_mape": outcome.challenger_mape,
-                    "improvement_pct": outcome.improvement_pct,
                     "promoted": int(outcome.decision.startswith("promoted")),
                 }
             )
+            if outcome.improvement_pct is not None:
+                mlflow.log_metric("improvement_pct", outcome.improvement_pct)
         if outcome is not None and outcome.cv_beats_all_baselines is not None:
             mlflow.log_metric("cv_beats_all_baselines", int(outcome.cv_beats_all_baselines))
             mlflow.log_metrics({f"cv_{m}_mae_mean": v for m, v in outcome.cv_mae.items()})

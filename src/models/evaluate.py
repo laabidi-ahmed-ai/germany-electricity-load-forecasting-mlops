@@ -23,7 +23,7 @@ import pandas as pd
 
 from src.features.build_features import TARGET, expanding_window_splits
 from src.features.horizons import DAY_AHEAD, Horizon, select_features
-from src.monitoring.metrics import compute_metrics, improvement_pct
+from src.monitoring.metrics import compute_metrics, improvement_pct, signed_pct
 
 log = logging.getLogger(__name__)
 
@@ -188,7 +188,7 @@ def format_report(cv: CVResult) -> str:
             lines.append(
                 f"- {CHALLENGER_NAME} **{word}** {b}: "
                 f"{cv.mean(CHALLENGER_NAME):,.0f} vs {cv.mean(b):,.0f} MW "
-                f"({v['improvement_pct']:+.1f}% MAE reduction)"
+                f"({signed_pct(v['improvement_pct'], '%')} MAE reduction)"
             )
         verdict = "YES" if cv.beats_all_baselines() else "NO"
         lines.append(f"- **{CHALLENGER_NAME} beats both seasonal-naive baselines: {verdict}**")
@@ -204,6 +204,7 @@ def log_cv_metrics(cv: CVResult) -> None:
     for model, r in cv.summary.iterrows():
         mlflow.log_metrics({f"{model}_{col}": float(r[col]) for col in cv.summary.columns})
     for b, v in cv.beats_baselines().items():
-        mlflow.log_metric(f"{CHALLENGER_NAME}_vs_{b}_improvement_pct", v["improvement_pct"])
+        if v["improvement_pct"] is not None:
+            mlflow.log_metric(f"{CHALLENGER_NAME}_vs_{b}_improvement_pct", v["improvement_pct"])
     if CHALLENGER_NAME in cv.summary.index:
         mlflow.log_metric("beats_all_baselines", int(cv.beats_all_baselines()))

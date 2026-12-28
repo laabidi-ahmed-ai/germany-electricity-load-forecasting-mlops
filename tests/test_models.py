@@ -9,7 +9,7 @@ import pytest
 from src.features.build_features import TARGET
 from src.features.horizons import DAY_AHEAD, NOWCAST, select_features
 from src.models import evaluate, tracking, train
-from src.models.baselines import BASELINE_FACTORIES, SeasonalNaive
+from src.models.baselines import SeasonalNaive, baseline_factories
 from src.models.evaluate import compute_metrics, cross_validate
 from tests.conftest import FAST_LGBM, synthetic_frame
 
@@ -36,7 +36,7 @@ def test_seasonal_naive_is_day_ahead_valid_by_construction() -> None:
     with pytest.raises(ValueError, match="lag_hours >= 24"):
         SeasonalNaive(1)
     assert SeasonalNaive(168).column in select_features(["load_lag_168", "load_lag_1"], DAY_AHEAD)
-    assert set(BASELINE_FACTORIES) == {"seasonal_naive_24", "seasonal_naive_168"}
+    assert set(baseline_factories(DAY_AHEAD)) == {"seasonal_naive_24", "seasonal_naive_168"}
 
 
 def test_seasonal_naive_requires_its_column() -> None:
@@ -171,13 +171,12 @@ def test_fit_model_uses_only_horizon_valid_features(frame) -> None:
     model, cols = train.fit_model(frame, DAY_AHEAD, FAST_LGBM)
     assert cols == select_features(frame.columns, DAY_AHEAD)
     assert "load_lag_1" not in model.feature_names_
-    assert not any(c.startswith("load_roll_") for c in model.feature_names_)
 
 
 # --- Cross-validation ---
 @pytest.fixture(scope="module")
 def cv(frame) -> evaluate.CVResult:
-    factories = {**BASELINE_FACTORIES, "lightgbm": train.lightgbm_factory(FAST_LGBM)}
+    factories = {**baseline_factories(DAY_AHEAD), "lightgbm": train.lightgbm_factory(FAST_LGBM)}
     return cross_validate(
         frame, factories, DAY_AHEAD, n_splits=3, val_hours=48, min_train_hours=24 * 20
     )
@@ -379,7 +378,6 @@ class _FastForecaster(train.LightGBMForecaster):
 
 def test_baselines_never_see_what_the_horizon_hides() -> None:
     from src.features.horizons import D_PLUS_1
-    from src.models.baselines import baseline_factories
 
     assert set(baseline_factories(DAY_AHEAD)) == {"seasonal_naive_24", "seasonal_naive_168"}
     assert set(baseline_factories(D_PLUS_1)) == {"seasonal_naive_48", "seasonal_naive_168"}
@@ -387,7 +385,6 @@ def test_baselines_never_see_what_the_horizon_hides() -> None:
 
 def test_cv_on_d_plus_1_compares_against_the_honest_baselines(frame) -> None:
     from src.features.horizons import D_PLUS_1
-    from src.models.baselines import baseline_factories
 
     factories = {**baseline_factories(D_PLUS_1), "lightgbm": train.lightgbm_factory(FAST_LGBM)}
     cv = cross_validate(

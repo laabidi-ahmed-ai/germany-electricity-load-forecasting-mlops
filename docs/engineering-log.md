@@ -119,9 +119,13 @@ Setup and the exact monitor queries: [observability.md](observability.md). Witho
 - `pyproject.toml` keeps the **ranges** — what the code is known to work with.
 - `requirements/constraints.txt` is the **lock**: the exact version of every package, direct and indirect, generated from those ranges by `uv` (`make lock`). It is *universal* — one file for Python 3.11+ on Linux, macOS and Windows, with a separate pin where a package differs by Python version.
 
-Every install except the dashboard's uses it: the cloud jobs (lean ingest and full), CI, and `make setup` all run `pip install … -c requirements/constraints.txt`; the Docker image runs `pip install -r requirements/constraints.txt`, then `pip install --no-deps . && pip check`. CI therefore tests exactly the versions production runs. Offline tests (`tests/test_lock.py`) fail if a dependency is added to `pyproject.toml` without re-locking, or if a bound changes so that a pinned version no longer satisfies it.
+The cloud jobs (lean ingest and full), CI, and `make setup` all run `pip install … -c requirements/constraints.txt`, so CI tests exactly the versions the jobs run. Two installs have a file of their own, with the same versions (since December 2026):
+- **The Docker image** installs `requirements/runtime.txt`, then runs `pip install --no-deps . && pip check`. This second lock leaves out the development tools (pytest, ruff), and `make lock` writes both. Before, the image had them too.
+- **The public dashboard** installs `dashboard/requirements.txt`, because Streamlit Cloud reads the file next to the app. Before, this file had ranges. Now it pins the nine packages it names. What those install in turn, for example pyarrow, is still chosen when the app is deployed.
 
-**The trade-off.** Upgrades no longer arrive by themselves, so they are now a deliberate step: `make lock-upgrade`, run the tests, push, and let CI confirm — one reviewed commit, easy to revert ([operations.md](operations.md)). The Streamlit dashboard keeps its own short range file (`dashboard/requirements.txt`): it only reinstalls when it is redeployed, and a broken deploy shows immediately on the page.
+Offline tests (`tests/test_lock.py`) fail if a dependency is added to `pyproject.toml` without re-locking, if a bound changes so that a pinned version no longer satisfies it, or if one of the two files does not agree with the lock.
+
+**The trade-off.** Upgrades no longer arrive by themselves, so they are now a deliberate step: `make lock-upgrade`, run the tests, push, and let CI confirm — one reviewed commit, easy to revert ([operations.md](operations.md)). The dashboard's versions are copied by hand; the test names the ones that differ.
 
 ## 7. Refitting after early stopping (measured)
 

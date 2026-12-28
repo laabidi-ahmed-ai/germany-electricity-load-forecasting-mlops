@@ -24,13 +24,16 @@ WORKDIR /app
 
 # Install the locked dependencies first: this layer depends only on the lock file, so
 # source edits do not invalidate it. The project itself goes in afterwards, without deps.
-COPY requirements/constraints.txt ./requirements/constraints.txt
-RUN pip install --upgrade pip && pip install -r requirements/constraints.txt
+# runtime.txt is the lock without the development tools (pytest, ruff).
+COPY requirements/runtime.txt ./requirements/runtime.txt
+RUN pip install --upgrade pip && pip install -r requirements/runtime.txt
 
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
 COPY config ./config
 COPY dashboard ./dashboard
+# The theme only, never the whole folder: a local secrets.toml must not end up in the image.
+COPY .streamlit/config.toml ./.streamlit/config.toml
 RUN pip install --no-deps . && pip check
 
 # Non-root runtime user; data/ is a mounted volume.

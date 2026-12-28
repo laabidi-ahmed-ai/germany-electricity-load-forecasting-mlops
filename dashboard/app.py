@@ -10,6 +10,7 @@ Run locally with ``make dashboard`` (``streamlit run dashboard/app.py``).
 
 from __future__ import annotations
 
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -29,7 +30,10 @@ from dashboard import queries as q  # noqa: E402
 from src.data.db import EVENT_CHECK, EVENT_POST_PROMOTION, EVENT_RETRAIN  # noqa: E402
 from src.features.horizons import D_PLUS_1, DAY_AHEAD  # noqa: E402
 
+log = logging.getLogger(__name__)
+
 CACHE_TTL_SECONDS = 10 * 60
+DB_ERROR = "Could not read the database. Please try again in a few minutes."
 COLORS = {
     "actual": "#1f2937",
     "model": "#2563eb",
@@ -140,6 +144,8 @@ def comparison_text(window: dict[str, Any]) -> str:
     """The model's average error against the official one, in words, better or worse."""
     if not window["judged"]:
         return unjudged_text(window)
+    if window["improvement_pct"] is None:  # the official forecast was right on every hour
+        return NA
     side = "lower" if window["model_beats_official"] else "higher"
     return f"{abs(window['improvement_pct']):.1f} % {side} than the official forecast"
 
@@ -153,10 +159,12 @@ def panel_headline(head: dict[str, Any], acc: dict[str, Any], tz: str) -> None:
     c1, c2, c3, c4, c5 = st.columns(5)
     with c1:
         if w30["judged"]:
+            gain = w30["improvement_pct"]
+            delta = NA if gain is None else f"{-gain:+.1f} %"  # minus: a lower error
             st.metric(
                 "Model error · last 30 days",
                 fmt_mw(w30["model_mae"]),
-                delta=f"{-w30['improvement_pct']:+.1f} % vs official",  # minus: a lower error
+                delta=f"{delta} vs official",
                 delta_color="inverse",
             )
             st.caption(
@@ -307,8 +315,10 @@ def panel_accuracy(acc: dict[str, Any], head: dict[str, Any], days: int, tz: str
                 )
                 continue
             verdict = "model ahead" if w["model_beats_official"] else "official ahead"
+            gain = w["improvement_pct"]
+            lead = NA if gain is None else f"{abs(gain):.1f} %"
             st.markdown(
-                f"**Last {w['days']} days** — {w['n_hours']} hours · {verdict} by {abs(w['improvement_pct']):.1f} % on MAE"
+                f"**Last {w['days']} days** — {w['n_hours']} hours · {verdict} by {lead} on MAE"
                 + on_time_text(w)
             )
             table = pd.DataFrame(
@@ -541,7 +551,7 @@ def panel_monitoring(mon: dict[str, Any], tz: str) -> None:
             model_version=timeline["model_version"].map(lambda v: "" if v is None else f"v{v}"),
             # stored as a fraction (0.25 = 25 %); may be NULL when the drift check failed
             drift_share=pd.to_numeric(timeline["drift_share"]) * 100,
-            on_time_pct_7d=pd.to_numeric(timeline["on_time_pct_7d"]),  # None before Step 8
+            on_time_pct_7d=pd.to_numeric(timeline["on_time_pct_7d"]),  # None before November 2026
         )
         st.dataframe(
             shown,
@@ -581,24 +591,29 @@ def main() -> None:
         )
         if st.button("Refresh data", width="stretch"):
             st.cache_data.clear()
-        st.caption(f"Source: {q.describe_database(url)} · cached {CACHE_TTL_SECONDS // 60} min")
 
-    # A broken URL or unreachable host should read as a message, not a traceback.
+    # The page is public, and a database error can name the server: the error goes to the log,
+    # the page shows a fixed message. So everything that needs the database is read here.
     try:
+        source = q.describe_database(url)
         head = load_headline(url)
         acc = load_accuracy(url, days)
-    except Exception as exc:
-        st.error(f"Could not read the database: {exc}")
+        forecast = load_latest_forecast(url)
+        monitoring = load_monitoring(url)
+    except Exception:
+        log.exception("could not read the database")
+        st.error(DB_ERROR)
         st.stop()
 
+    st.sidebar.caption(f"Source: {source} · cached {CACHE_TTL_SECONDS // 60} min")
     st.title("Germany day-ahead electricity load forecast")
     panel_headline(head, acc, tz)
     st.divider()
-    panel_forecast(load_latest_forecast(url), tz)
+    panel_forecast(forecast, tz)
     st.divider()
     panel_accuracy(acc, head, days, tz)
     st.divider()
-    panel_monitoring(load_monitoring(url), tz)
+    panel_monitoring(monitoring, tz)
 
 
 if __name__ == "__main__":  # streamlit runs the script as __main__

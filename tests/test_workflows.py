@@ -207,8 +207,9 @@ def test_ci_and_docker_install_the_locked_versions() -> None:
     ci = run_lines(load("ci.yml"))
     assert 'pip install -e ".[dev]" -c requirements/constraints.txt' in ci
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
-    lock_copy = dockerfile.index("COPY requirements/constraints.txt")
-    lock_install = dockerfile.index("pip install -r requirements/constraints.txt")
+    # the lock without the development tools (tests/test_lock.py compares it with the full one)
+    lock_copy = dockerfile.index("COPY requirements/runtime.txt")
+    lock_install = dockerfile.index("pip install -r requirements/runtime.txt")
     # the dependency layer is built before any source is copied, so edits keep it cached
     assert lock_copy < lock_install < dockerfile.index("COPY src")
     assert lock_install < dockerfile.index("COPY pyproject.toml")
@@ -425,6 +426,13 @@ def test_lean_requirements_cover_the_ingest_cli_imports() -> None:
     assert not ({"lightgbm", "mlflow", "evidently", "torch"} & listed)
 
 
+def test_make_setup_upgrades_pip_through_python() -> None:
+    """On Windows, pip.exe cannot replace itself while it runs."""
+    makefile = (PROJECT_ROOT / "Makefile").read_text(encoding="utf-8")
+    assert "$(PY) -m pip install --upgrade pip" in makefile
+    assert "$(PIP) install --upgrade pip" not in makefile
+
+
 def test_dockerfile_and_compose_do_not_depend_on_local_mlruns() -> None:
     compose = yaml.safe_load((PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
     api = compose["services"]["api"]
@@ -432,6 +440,26 @@ def test_dockerfile_and_compose_do_not_depend_on_local_mlruns() -> None:
     assert not any("mlruns" in v for v in api.get("volumes", []))
     dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
     assert "libgomp1" in dockerfile and 'CMD ["uvicorn", "src.serving.api:app"' in dockerfile
+
+
+def test_the_image_has_the_dashboard_theme_but_never_a_local_secret() -> None:
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    copies = [line.split()[1:-1] for line in dockerfile.splitlines() if line.startswith("COPY ")]
+    sources = [source for copy in copies for source in copy]
+    assert [s for s in sources if s.startswith(".")] == [".streamlit/config.toml"]  # nor "COPY ."
+    assert "ADD " not in dockerfile
+    ignored = (PROJECT_ROOT / ".dockerignore").read_text(encoding="utf-8").splitlines()
+    assert {".env", ".streamlit/secrets.toml"} <= set(ignored)
+
+
+def test_compose_runs_the_same_postgres_version_as_ci() -> None:
+    """CI's is production's. Since 18, the image wants its volume above the data folder."""
+    compose = yaml.safe_load((PROJECT_ROOT / "docker-compose.yml").read_text(encoding="utf-8"))
+    database = compose["services"]["db"]
+    (job,) = load("ci.yml")["jobs"].values()
+    major = job["services"]["postgres"]["image"].rsplit("-pg", 1)[1]
+    assert database["image"] == f"postgres:{major}" and int(major) >= 18
+    assert database["volumes"] == ["pgdata:/var/lib/postgresql"]
 
 
 def test_compose_lets_env_override_the_database_and_checks_each_service() -> None:

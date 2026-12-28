@@ -50,6 +50,7 @@ from src.monitoring.metrics import (
     model_issues,
     official_accuracy,
     score_pair,
+    signed_pct,
     window_metrics,
     with_model_forecast,
 )
@@ -107,7 +108,7 @@ class PerformanceReport:
             lines.append(
                 f"  {w.window_days:>2}d ({w.n_hours}h): model MAE {w.model_mae:,.0f} MW / "
                 f"{w.model_mape:.2f}%  vs official {w.official_mae:,.0f} MW / "
-                f"{w.official_mape:.2f}%  -> model {verdict} official ({w.improvement_pct:+.1f}%)"
+                f"{w.official_mape:.2f}%  -> model {verdict} official ({signed_pct(w.improvement_pct, '%')})"
                 + punctuality(w)
             )
         for days, m in self.official_only.items():
@@ -163,7 +164,6 @@ class BacktestReport(HeadToHead):
     train_rows: int
     train_end: pd.Timestamp
     daily: pd.DataFrame
-    by_hour: pd.DataFrame  # hour-of-day (local) breakdown
 
     def summary(self) -> str:
         verdict = "BEATS" if self.model_beats_official else "LOSES TO"
@@ -173,7 +173,8 @@ class BacktestReport(HeadToHead):
             f"({self.n_hours}h; model trained on {self.train_rows:,} rows up to {self.train_end:%Y-%m-%d}):\n"
             f"  model    MAE {self.model_mae:,.0f} MW / MAPE {self.model_mape:.2f}%\n"
             f"  official MAE {self.official_mae:,.0f} MW / MAPE {self.official_mape:.2f}%\n"
-            f"  -> model {verdict} the official forecast ({self.improvement_pct:+.1f}% MAE); "
+            f"  -> model {verdict} the official forecast "
+            f"({signed_pct(self.improvement_pct, '%')} MAE); "
             f"model wins {days_won}/{len(self.daily)} days"
         )
 
@@ -230,20 +231,6 @@ def backtest_vs_official(
     if len(aligned) < MIN_WINDOW_HOURS:
         raise ValueError(f"only {len(aligned)} hours have an official forecast in the window")
     aligned = aligned.rename_axis("timestamp_utc").reset_index()
-    s = score_pair(aligned)
-
-    local_hour = aligned["timestamp_utc"].dt.tz_convert("Europe/Berlin").dt.hour
-    by_hour = (
-        aligned.assign(
-            hour=local_hour,
-            model_ae=(aligned["model_mw"] - aligned["actual_mw"]).abs(),
-            official_ae=(aligned["official_mw"] - aligned["actual_mw"]).abs(),
-        )
-        .groupby("hour")[["model_ae", "official_ae"]]
-        .mean()
-        .rename(columns={"model_ae": "model_mae", "official_ae": "official_mae"})
-        .reset_index()
-    )
     report = BacktestReport(
         start=aligned["timestamp_utc"].min(),
         end=aligned["timestamp_utc"].max(),
@@ -251,8 +238,7 @@ def backtest_vs_official(
         train_rows=len(train),
         train_end=train.index.max(),
         daily=daily_metrics(aligned),
-        by_hour=by_hour,
-        **s,
+        **score_pair(aligned),
     )
     log.info("backtest:\n%s", report.summary())
     return report
