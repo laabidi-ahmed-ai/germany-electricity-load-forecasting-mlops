@@ -1,10 +1,10 @@
 """Horizon-aware feature selection: which columns a model may see for a given lead time.
 
 Day-ahead: the forecast for every hour of day D+1 is issued once day D is complete,
-so for a target hour t on D+1 the load is known only up to t-24h (for 00:00) and
-t-47h (for 23:00). We use the standard simplification of a fixed 24-hour
-information cutoff: a load-derived feature is day-ahead valid only if the most
-recent observation it uses is at least 24 hours before t.
+so for a target hour t on D+1 the newest known load is t-1h (for 00:00) to t-24h
+(for 23:00). We use the standard simplification of a fixed 24-hour information
+cutoff: a load-derived feature is day-ahead valid only if the most recent
+observation it uses is at least 24 hours before t.
 
 For the frame built in ``build_features`` that means:
 

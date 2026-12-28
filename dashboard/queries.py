@@ -416,7 +416,8 @@ def event_timeline(events: pd.DataFrame) -> pd.DataFrame:
 
 
 def _on_time_pct_7d(details: dict[str, Any]) -> float | None:
-    """The 7-day on-time share a pass recorded in ``details`` (None before Step 8)."""
+    """The 7-day on-time share a pass recorded in ``details``; None in passes from before
+    November 2026, when it was added."""
     performance = (details.get("decision") or {}).get("performance") or {}
     windows = performance.get("windows") or []
     return next((w.get("on_time_pct") for w in windows if w.get("window_days") == 7), None)

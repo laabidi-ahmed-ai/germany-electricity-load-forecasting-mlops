@@ -2,11 +2,13 @@
 
 * ``GET /health``          - liveness, which champion is loaded, data freshness, and
                              ``status`` = ``ok`` | ``degraded`` with short ``reasons``
-* ``GET /forecast``        - compute the day-ahead forecast now with the champion
-                             and the training feature pipeline (``?hours=24``)
-* ``GET /forecast/latest`` - the most recently issued batch forecast from the DB
-                             (instant; what the dashboard reads), described by the model
-                             that issued it
+* ``GET /forecast``        - compute the forecast now with the champion and the training
+                             feature pipeline. ``?hours=1`` to ``24`` shortens it only for a
+                             rolling champion (``day_ahead``), not for the current one, which
+                             forecasts all of tomorrow
+* ``GET /forecast/latest`` - the most recently issued batch forecast from the DB (instant),
+                             described by the model that issued it. The dashboard shows the
+                             same forecast, but reads the database itself, not this API
 
 The champion is loaded at startup from the database export (``model_artifacts``, see
 ``src.models.registry``), so the API needs only ``DATABASE_URL``. It then follows the

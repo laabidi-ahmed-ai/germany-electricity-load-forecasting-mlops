@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "germany-electricity-load-forecasting-mlops"
 version = "0.1.0"
-description = "End-to-end MLOps system forecasting Germany's day-ahead hourly electricity load (DE_LU)."
+description = "End-to-end MLOps system forecasting Germany's day-ahead hourly electricity load (SMARD region DE)."
 readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }

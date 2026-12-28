@@ -541,7 +541,7 @@ def panel_monitoring(mon: dict[str, Any], tz: str) -> None:
             model_version=timeline["model_version"].map(lambda v: "" if v is None else f"v{v}"),
             # stored as a fraction (0.25 = 25 %); may be NULL when the drift check failed
             drift_share=pd.to_numeric(timeline["drift_share"]) * 100,
-            on_time_pct_7d=pd.to_numeric(timeline["on_time_pct_7d"]),  # None before Step 8
+            on_time_pct_7d=pd.to_numeric(timeline["on_time_pct_7d"]),  # None before November 2026
         )
         st.dataframe(
             shown,

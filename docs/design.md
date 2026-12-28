@@ -148,7 +148,7 @@ Reasons, numbers and rehearsals: [engineering log §12](engineering-log.md#12-th
 
 ## 7. Configuration and secrets
 
-Settings are typed in `config/settings.py` and read from the environment: `.env` locally (copy `.env.example`), GitHub Secrets in the cloud. No secret is ever committed. The data sources need no key. The secrets are:
+Settings are typed in `config/settings.py` and read from the environment: `.env` locally (copy `.env.example`), GitHub Secrets for the cloud jobs. The public dashboard gets its `DATABASE_URL` from the *Secrets* in its Streamlit settings. No secret is ever committed. The data sources need no key. The secrets are:
 
 - `DATABASE_URL`: the Postgres connection string. Without it, everything runs on a local SQLite file.
 - `MLFLOW_TRACKING_URI`: optional; the cloud jobs fall back to `DATABASE_URL`.

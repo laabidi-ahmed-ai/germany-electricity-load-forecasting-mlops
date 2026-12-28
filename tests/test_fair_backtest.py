@@ -316,8 +316,9 @@ def test_the_three_rows_score_the_same_hours(engine) -> None:
     assert len(report.autocorr) == fb.AUTOCORR_LAGS
 
     text_out = report.summary()
-    for needle in ("Fair backtest", "95% CI", "bracket", "seed 0", "1-day blocks", "lags 1-7"):
+    for needle in ("Fair backtest", "95% CI", "seed 0", "1-day blocks", "lags 1-7"):
         assert needle in text_out
+    assert "neither a lower nor an upper bound for the live result" in text_out
     # 14 target days are 2 blocks of 7: the summary must not give a verdict.
     assert report.headline.ci.n_blocks == 2
     assert f"-> {fb.TOO_FEW_BLOCKS}" in text_out and "no verdict" in text_out

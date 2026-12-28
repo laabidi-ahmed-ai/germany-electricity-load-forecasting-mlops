@@ -14,14 +14,14 @@ distance = shift in units of the reference standard deviation) and the threshold
 a column drifts when ``score > threshold``. The ``runner`` argument lets tests inject a
 fake instead of Evidently.
 
-Thresholds (calibrated on this data): Evidently's default numeric threshold (0.1)
-flags 5-8 of the 8 monitored features in every 30-day window of every year - it
-detects ordinary year-to-year weather / demand variation. Replaying the seasonal
-comparison over 2022-2026 shows normal windows scoring 0.05-0.25 per feature, while
-the genuine regime shifts (Sep 2022 energy crisis, its 2023 aftermath) score 0.25-0.5
-on the load lags. Defaults are therefore ``column_threshold = 0.25`` and
-``drift_share = 0.5`` (half of the monitored features must move). Both are CLI /
-config knobs.
+Thresholds (calibrated on this data with the first model, which had 8 monitored
+features; the current one has 7): Evidently's default numeric threshold (0.1) flagged
+5-8 of the 8 in every 30-day window of every year - it detects ordinary year-to-year
+weather / demand variation. Replaying the seasonal comparison over 2022-2026 shows
+normal windows scoring 0.05-0.25 per feature, while the genuine regime shifts (Sep 2022
+energy crisis, its 2023 aftermath) score 0.25-0.5 on the load lags. Defaults are
+therefore ``column_threshold = 0.25`` and ``drift_share = 0.5`` (half of the monitored
+features must move). Both are CLI / config knobs.
 
 CLI::
 

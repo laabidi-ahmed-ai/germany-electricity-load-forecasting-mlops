@@ -34,9 +34,11 @@ for every hour as long as the latency is under 7 h 40 min.
 
 What that means for the result. The live job reads the run of 00 or 03 UTC on the issue day
 (lead 20-43 h); the replay reads runs made at least 48 h before most hours, about a day older.
-The fair result is therefore a *lower* bound for the model, the measured-weather result an
-upper bound, and the live record lies in between. Open-Meteo's Single Runs API would replay the
-exact live run, but it is archived only from 2 April 2026, so it cannot cover a year.
+That works against the model. The load works for it: up to June 2026 only SMARD's corrected
+values exist (below), which no live forecast had. So the fair result is neither a lower nor an
+upper bound for the live one, and the measured-weather result only shows the most that better
+weather could add (docs/results.md §3). Open-Meteo's Single Runs API would replay the exact live
+run, but it is archived only from 2 April 2026, so it cannot cover a year.
 
 No leakage. The model is trained once, exactly as in ``backtest_vs_official``, on rows up to
 ``as_of - days`` with their archive weather (what the live model trains on). A target day is
@@ -406,8 +408,9 @@ class FairBacktestReport:
             ),
             *(f"  {self.rows[k].line()}" for k in (NEWEST, DAY2, MEASURED)),
             self._verdict_line(),
-            "     bracket: issue-time weather is about a day older than the live job's (a lower "
-            "bound for the model); measured weather is an upper bound",
+            "     neither a lower nor an upper bound for the live result: the weather forecasts are "
+            "about a day older than the live job's (against the model), and up to June 2026 the load "
+            "is SMARD's corrected one (for it)",
             f"  headline hours on _previous_day1: {n_day1:,} of {self.n_hours:,} "
             f"({100 * n_day1 / self.n_hours:.1f} %); all others _previous_day2",
             f"  bootstrap: {h.ci.n_boot:,} resamples of {h.ci.n_blocks} blocks of {BLOCK_DAYS} "

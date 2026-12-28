@@ -31,7 +31,7 @@ def test_smard_dst_week_is_contiguous_in_utc() -> None:
 
 
 def test_smard_autumn_week_keeps_its_169th_hour() -> None:
-    """2024-10-27T22:00Z is the last hour of the 169-hour week file (fix plan Step 12)."""
+    """The clocks went back that Sunday: 2024-10-27T22:00Z is the 169th hour of its week file."""
     df = SmardClient().fetch_load("2024-10-27T22:00", "2024-10-27T23:00")
     assert list(df["timestamp_utc"]) == list(
         pd.date_range("2024-10-27T22:00Z", periods=2, freq="h")

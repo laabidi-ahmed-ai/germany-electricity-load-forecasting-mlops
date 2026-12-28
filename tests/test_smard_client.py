@@ -169,7 +169,7 @@ def test_get_json_names_what_came_back_when_the_body_is_not_json() -> None:
     assert "502 Bad Gateway" in str(e.value)
 
 
-# --- Week lengths across DST (fix plan Step 12) ---
+# --- Week lengths across DST: 167, 168 or 169 hours ---
 # Mon 2024-10-21 00:00 CEST = 2024-10-20T22:00Z; the next Monday 00:00 CET = 2024-10-27T23:00Z.
 AUTUMN_WEEK_MS = 1_729_461_600_000
 AUTUMN_NEXT_WEEK_MS = AUTUMN_WEEK_MS + 169 * MS_PER_HOUR
