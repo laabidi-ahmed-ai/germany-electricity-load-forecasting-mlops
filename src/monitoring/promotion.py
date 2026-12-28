@@ -134,7 +134,13 @@ from config.log import configure_logging
 from src.data import db
 from src.data.weather_client import national_average
 from src.features.build_features import TARGET, build_feature_frame
-from src.features.horizons import LOCAL_TZ, Horizon, most_recent_load_lag, select_features
+from src.features.horizons import (
+    LOCAL_TZ,
+    Horizon,
+    most_recent_load_lag,
+    select_features,
+    target_days,
+)
 from src.models import registry
 from src.models.registry import LoadedModel
 from src.monitoring.metrics import (
@@ -358,11 +364,6 @@ class ReplayRefusedError(ValueError):
     """The two models cannot be compared fairly (horizon, features, training window)."""
 
 
-def target_day(hours: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """The Berlin calendar day (naive midnight) of each UTC hour."""
-    return hours.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
-
-
 def _first_hour_of(days: pd.DatetimeIndex) -> pd.DatetimeIndex:
     """The first UTC hour of each Berlin calendar day."""
     return days.tz_localize(LOCAL_TZ).tz_convert("UTC")
@@ -516,7 +517,7 @@ def compare_on_live_hours(
 
     # The first `days` complete target days: over (their last hour has an actual) and
     # scored for at least MIN_DAY_COVERAGE of their 23, 24 or 25 hours. Shorter days are skipped.
-    day = target_day(pd.DatetimeIndex(hours["timestamp_utc"]))
+    day = target_days(pd.DatetimeIndex(hours["timestamp_utc"]))
     over = _last_hour_of(day) <= base["timestamp_utc"].max()
     scored_per_day = pd.Series(1, index=day[over]).groupby(level=0).size()
     days_over = scored_per_day.index

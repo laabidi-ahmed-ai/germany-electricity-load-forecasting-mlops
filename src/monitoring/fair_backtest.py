@@ -87,7 +87,7 @@ from src.data.weather_client import (
     national_average,
 )
 from src.features.build_features import TARGET, WEATHER_COLUMNS, build_features
-from src.features.horizons import D_PLUS_1, LOCAL_TZ, Horizon
+from src.features.horizons import D_PLUS_1, Horizon, target_days
 from src.monitoring.metrics import MIN_WINDOW_HOURS, HeadToHead, score_pair
 from src.monitoring.performance import read_official, split_for_backtest
 
@@ -122,11 +122,6 @@ MAX_DROPPED_SHARE = 0.01  # warn when more hours than this lack archived forecas
 
 
 # --- Issue times and which archived forecast each hour may read ---
-def target_days(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
-    """The Berlin calendar day (naive midnight) of each UTC hour: the day its issue targets."""
-    return index.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
-
-
 def issue_times(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
     """05:40 UTC on the day before each hour's Berlin target day."""
     day_before = target_days(index) - pd.Timedelta(days=1)

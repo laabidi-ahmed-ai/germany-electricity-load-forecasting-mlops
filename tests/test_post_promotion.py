@@ -20,7 +20,7 @@ from sqlalchemy import delete, update
 
 from src.data import db
 from src.features.build_features import TARGET
-from src.features.horizons import D_PLUS_1, DAY_AHEAD, select_features
+from src.features.horizons import D_PLUS_1, DAY_AHEAD, select_features, target_days
 from src.monitoring import metrics, promotion, retrain
 from src.serving.forecast import build_serving_features, make_day_ahead_forecast, store_forecast
 from tests.conftest import fake_loaded_model, load_curve
@@ -220,7 +220,7 @@ def test_both_models_are_scored_on_exactly_the_new_champions_scored_hours(
     c = compare(w)
 
     live = scored_hours(w)
-    day = promotion.target_day(pd.DatetimeIndex(live["timestamp_utc"]))
+    day = target_days(pd.DatetimeIndex(live["timestamp_utc"]))
     assert "2024-01-29" not in set(day.strftime("%Y-%m-%d"))  # its only issue was late
     # the first 7 scored days that are over: 27, 28, 30, 31 Jan, 1 - 3 Feb
     chosen = [f"2024-01-{d}" for d in (27, 28, 30, 31)] + [f"2024-02-0{d}" for d in (1, 2, 3)]

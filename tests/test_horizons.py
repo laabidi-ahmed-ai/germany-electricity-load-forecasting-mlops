@@ -21,6 +21,7 @@ from src.features.horizons import (
     excluded_features,
     most_recent_load_lag,
     select_features,
+    target_days,
 )
 
 
@@ -106,6 +107,15 @@ def local_day(day: str) -> pd.DatetimeIndex:
     start = pd.Timestamp(day).tz_localize("Europe/Berlin")
     end = (pd.Timestamp(day) + pd.Timedelta(days=1)).tz_localize("Europe/Berlin")
     return pd.date_range(start, end, freq="h", inclusive="left").tz_convert("UTC")
+
+
+@pytest.mark.parametrize(
+    ("day", "n_hours"), [("2026-03-29", 23), ("2026-07-15", 24), ("2026-10-25", 25)]
+)
+def test_target_days_are_berlin_days_of_23_24_or_25_hours(day: str, n_hours: int) -> None:
+    hours = local_day(day)
+    around = hours.union([hours[0] - pd.Timedelta(hours=1), hours[-1] + pd.Timedelta(hours=1)])
+    assert list(target_days(around) == pd.Timestamp(day)) == [False, *[True] * n_hours, False]
 
 
 @pytest.mark.parametrize(

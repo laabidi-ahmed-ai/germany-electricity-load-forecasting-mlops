@@ -52,6 +52,11 @@ _LAG_RE = re.compile(r"^load_lag_(\d+)$")
 Times = TypeVar("Times", pd.Timestamp, pd.DatetimeIndex, pd.Series)
 
 
+def target_days(hours: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """The Berlin calendar day (naive midnight) of each UTC hour: the day a D+1 issue targets."""
+    return hours.tz_convert(LOCAL_TZ).tz_localize(None).normalize()
+
+
 @dataclass(frozen=True)
 class Horizon:
     """A forecast horizon = the minimum age (hours) of any load observation a feature may use.
@@ -84,8 +89,8 @@ class Horizon:
             return pd.Series(deadline, index=target.index, name=target.name)
         if isinstance(target, pd.Timestamp):
             return self.issue_deadline(pd.DatetimeIndex([target]))[0]
-        local_day = target.tz_convert(LOCAL_TZ).tz_localize(None).normalize()  # wall-clock dates
-        noon_before = local_day - pd.Timedelta(days=1) + pd.Timedelta(hours=AUCTION_CLOSE_HOUR)
+        day_before = target_days(target) - pd.Timedelta(days=1)
+        noon_before = day_before + pd.Timedelta(hours=AUCTION_CLOSE_HOUR)
         return noon_before.tz_localize(LOCAL_TZ).tz_convert("UTC")  # noon is never ambiguous
 
 

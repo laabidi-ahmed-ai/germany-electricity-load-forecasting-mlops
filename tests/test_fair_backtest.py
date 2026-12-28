@@ -18,7 +18,13 @@ from src.data import _http, db
 from src.data import weather_client as wc
 from src.data.weather_client import GERMAN_CITIES, WeatherClient
 from src.features.build_features import TARGET, WEATHER_COLUMNS, build_feature_frame
-from src.features.horizons import D_PLUS_1, DAY_AHEAD, most_recent_load_lag, select_features
+from src.features.horizons import (
+    D_PLUS_1,
+    DAY_AHEAD,
+    most_recent_load_lag,
+    select_features,
+    target_days,
+)
 from src.models import train as train_mod
 from src.monitoring import fair_backtest as fb
 from src.monitoring import performance as perf
@@ -140,7 +146,7 @@ def test_blocks_are_whole_weeks_of_berlin_target_days() -> None:
         np.concatenate([berlin_day(d) for d in pd.date_range("2026-03-20", "2026-04-12").date])
     )  # 24 days, including the 23-hour 29 March
     blocks = fb.target_day_blocks(hours)
-    days = fb.target_days(hours)
+    days = target_days(hours)
     per_day = pd.Series(blocks).groupby(days).nunique()
     assert (per_day == 1).all()  # a target day is never split
     days_per_block = pd.Series(days).groupby(blocks).nunique()
