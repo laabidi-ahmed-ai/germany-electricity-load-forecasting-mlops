@@ -121,7 +121,7 @@ Setup and the exact monitor queries: [observability.md](observability.md). Witho
 
 The cloud jobs (lean ingest and full), CI, and `make setup` all run `pip install … -c requirements/constraints.txt`, so CI tests exactly the versions the jobs run. Two installs have a file of their own, with the same versions (since December 2026):
 - **The Docker image** installs `requirements/runtime.txt`, then runs `pip install --no-deps . && pip check`. This second lock leaves out the development tools (pytest, ruff), and `make lock` writes both. Before, the image had them too.
-- **The public dashboard** installs `dashboard/requirements.txt`, because Streamlit Cloud reads the file next to the app. Before, this file had ranges. Now it pins the nine packages it names. What those install in turn, for example pyarrow, is still chosen when the app is deployed.
+- **The public dashboard** installs `dashboard/requirements.txt`, because Streamlit Cloud reads the file next to the app. Before, this file had ranges. Now it pins the nine packages it names, and its line `-c ../requirements/constraints.txt` gives the packages those install in turn, for example pyarrow, their locked versions too.
 
 Offline tests (`tests/test_lock.py`) fail if a dependency is added to `pyproject.toml` without re-locking, if a bound changes so that a pinned version no longer satisfies it, or if one of the two files does not agree with the lock.
 

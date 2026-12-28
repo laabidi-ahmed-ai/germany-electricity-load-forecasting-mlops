@@ -1437,7 +1437,9 @@ Ranges live in `pyproject.toml`. The exact versions live in two lock files, gene
   The Docker image installs it.
 
 Never edit these two by hand. `dashboard/requirements.txt`, which Streamlit Cloud installs, is
-different: it names nine packages, and their versions are copied by hand from the lock.
+different: it names nine packages, and their versions are copied by hand from the lock. Its line
+`-c ../requirements/constraints.txt` gives the packages those install in turn their locked
+versions, with nothing to copy.
 `uv` is a separate tool: `pip install uv` inside the activated venv. Without `make` (plain Git
 Bash on Windows), run the two commands shown in the `Makefile`, `LOCK_CMD` first, then
 `RUNTIME_LOCK_CMD`.
@@ -1450,8 +1452,8 @@ Bash on Windows), run the two commands shown in the `Makefile`, `LOCK_CMD` first
   `pip install -e ".[dev]" -c requirements/constraints.txt`, `python -m pytest -m "not
   integration"` and ruff. `tests/test_lock.py` names the versions to copy into
   `dashboard/requirements.txt`. Read `git diff requirements/constraints.txt`: a new *major* version
-  (pandas 2 → 3) deserves a look at its changelog. Push and wait for CI on 3.11 and 3.12. If the
-  dashboard's versions changed, reboot the app after the merge (*Routine procedures*, above).
+  (pandas 2 → 3) deserves a look at its changelog. Push and wait for CI on 3.11 and 3.12. After the
+  merge, reboot the app (*Routine procedures*, above): its packages come from the lock too.
 - **Upgrade one package only.** Add `--upgrade-package <name>` to the first lock command instead
   of `--upgrade`, then run the second one.
 - **An upgrade broke something.** `git revert` the lock commit: production goes back to the

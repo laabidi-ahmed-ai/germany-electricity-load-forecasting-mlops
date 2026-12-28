@@ -1017,7 +1017,7 @@ def test_dashboard_requirements_cover_its_imports() -> None:
     listed = {
         Requirement(line).name
         for line in (PROJECT_ROOT / "dashboard" / "requirements.txt").read_text().splitlines()
-        if line.strip() and not line.startswith("#")
+        if line.strip() and not line.startswith(("#", "-"))  # "-": the -c line
     }
     assert {"streamlit", "plotly", "pandas", "sqlalchemy", "psycopg", "pydantic-settings"} <= listed
     assert not ({"lightgbm", "mlflow", "evidently", "torch", "fastapi"} & listed)
