@@ -17,6 +17,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from sqlalchemy import delete, update
+from sqlalchemy.exc import OperationalError
 
 from src.data import db
 from src.features.build_features import TARGET
@@ -173,6 +174,12 @@ def check(w, as_of=AS_OF_DUE, **kwargs) -> promotion.PostPromotionReport:
         champion_promoted_at=w.state["promoted_at"],
         **kwargs,
     )
+
+
+def database_error() -> OperationalError:
+    """What the driver raises when the server does not answer: its text names the server."""
+    cause = Exception("connection to server at ep-secret-host.neon.tech failed")
+    return OperationalError("SELECT 1", {}, cause)
 
 
 def events(engine, kind=db.EVENT_POST_PROMOTION) -> pd.DataFrame:
@@ -690,24 +697,28 @@ def test_a_corrupt_previous_export_closes_the_check_at_once(world, monkeypatch) 
 
 
 def test_any_other_replay_failure_fails_until_the_wait_limit_then_closes(
-    world, monkeypatch
+    world, monkeypatch, caplog
 ) -> None:
     def broken(engine, version, **kwargs):
-        raise OSError("cannot load the old model's environment")
+        raise database_error()
 
     monkeypatch.setattr(promotion.registry, "load_version", broken)
-    with pytest.raises(OSError, match="environment"):  # the job fails; next pass retries
+    with pytest.raises(OperationalError):  # the job fails; next pass retries
         check(world, act=True)
     assert events(world.engine).empty and world.promoted == []
 
-    # About 10 days after the promotion, with a 7-day limit: closed, with the error.
+    # About 10 days after the promotion, with a 7-day limit: closed. The public dashboard shows
+    # the reason, so it has the error's class only; the log has the rest.
     report = check(world, act=True, max_wait_days=7)
     assert report.verdict == promotion.INCONCLUSIVE and world.promoted == []
     assert report.reason == (
-        "v5 could not be loaded or replayed for 10 days (limit 7): OSError: cannot load the old "
-        "model's environment"
+        "v5 could not be loaded or replayed for 10 days (limit 7): OperationalError, see the "
+        "job's log"
     )
-    assert events(world.engine).iloc[0]["decision"] == db.DECISION_INCONCLUSIVE
+    event = events(world.engine).iloc[0]
+    assert event["decision"] == db.DECISION_INCONCLUSIVE and event["reason"] == report.reason
+    assert "ep-secret-host" not in str(event.to_dict())  # nor in the details
+    assert "ep-secret-host" in caplog.text
 
 
 def test_a_champion_promoted_by_hand_is_never_checked(world) -> None:
@@ -934,19 +945,24 @@ def test_a_pending_check_holds_new_challengers_unless_forced(world, passes) -> N
 
 
 def test_a_failing_check_still_records_the_pass_then_fails_the_job(
-    world, passes, monkeypatch
+    world, passes, monkeypatch, caplog
 ) -> None:
     passes.fire["on"] = True
 
     def boom(*a, **k):
-        raise OSError("database went away")
+        raise database_error()
 
     monkeypatch.setattr(promotion, "post_promotion_check", boom)
     url = str(world.engine.url)
-    with pytest.raises(RuntimeError, match="post-promotion check failed: database went away"):
+    with pytest.raises(RuntimeError, match=r"post-promotion check failed: .*ep-secret-host"):
         retrain.main(["--no-mlflow", "--database-url", url, "--as-of", str(AS_OF_DUE)])
     event = events(world.engine, db.EVENT_RETRAIN).iloc[0]  # scored and recorded first
-    assert event["decision"] == "skipped" and "post-promotion check failed" in event["reason"]
+    assert event["decision"] == "skipped" and event["reason"] == (
+        "the post-promotion check failed (OperationalError, see the job's log): "
+        "no new challenger until it runs"
+    )
+    assert "ep-secret-host" not in str(event.to_dict())  # the public dashboard shows it
+    assert "ep-secret-host" in caplog.text
     assert passes.trained == [] and world.promoted == []
 
 

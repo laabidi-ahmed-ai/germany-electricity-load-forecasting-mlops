@@ -61,8 +61,8 @@ out-of-sample evidence is its live record, so that is what is checked:
   rolled back on doubt;
 * failures: any other error loading or replaying the previous champion fails the job (red),
   and the next pass tries again; after ``max_wait_days`` it closes the check
-  ``inconclusive`` with the error as the reason, so a broken export cannot hold retraining
-  for ever;
+  ``inconclusive`` with the error's class name as the reason (the job's log has the full
+  error), so a broken export cannot hold retraining for ever;
 * a rollback whose event could not be written: the pass still trains nothing and fails. The
   next pass sees the champion is the previous version of the latest automatic promotion,
   promoted after it, with no verdict since, and records the missing ``rolled_back`` verdict,
@@ -652,6 +652,15 @@ class PostPromotionReport:
         return json.loads(json.dumps(d, default=str))
 
 
+def error_label(err: Exception) -> str:
+    """An error as an event's reason may show it: its class name only.
+
+    The public dashboard shows the reasons, and the text of a database error can name the
+    server. Whoever uses this logs the full error.
+    """
+    return f"{type(err).__name__}, see the job's log"
+
+
 def post_promotion_check(
     engine: Engine,
     champion: LoadedModel,
@@ -692,11 +701,12 @@ def post_promotion_check(
     except Exception as err:
         if waited <= max_wait_days:
             raise  # perhaps transient: the job fails and the next pass tries again
+        log.exception("could not load or replay v%s", promotion.previous_version)
         report.verdict, report.reason = (
             INCONCLUSIVE,
             (
                 f"v{promotion.previous_version} could not be loaded or replayed for "
-                f"{waited:.0f} days (limit {max_wait_days}): {type(err).__name__}: {err}"
+                f"{waited:.0f} days (limit {max_wait_days}): {error_label(err)}"
             ),
         )
     else:

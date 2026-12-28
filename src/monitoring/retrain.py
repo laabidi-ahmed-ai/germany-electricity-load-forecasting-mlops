@@ -505,7 +505,10 @@ def post_promotion_hold(
     if force:
         return None
     if post_error is not None:
-        return f"the post-promotion check failed ({post_error}): no new challenger until it runs"
+        return (
+            f"the post-promotion check failed ({promotion.error_label(post_error)}): "
+            "no new challenger until it runs"
+        )
     if post is not None and post.pending:
         return (
             f"post-promotion check of v{post.new_version} is pending ({post.reason}): "
