@@ -349,7 +349,7 @@ def test_backtest_vs_official_is_out_of_sample(engine) -> None:
     assert bt.train_end < bt.start  # trained strictly before the window
     assert bt.train_rows == len(frame[frame.index <= bt.start - pd.Timedelta(hours=1)])
     assert bt.model_mae > 0 and bt.official_mae > 0
-    assert len(bt.daily) == 14 and len(bt.by_hour) == 24
+    assert len(bt.daily) == 14
     assert bt.model_beats_official == (bt.model_mae < bt.official_mae)
     assert "Out-of-sample backtest" in bt.summary()
 

@@ -11,8 +11,6 @@ before t:
 * Lags ``load_lag_{k}`` = load at t-k hours (k in 1, 24, 48, 168). Computed on a
   complete hourly index, so a lag is always a true time offset, never "k rows ago"
   across a data gap.
-* Rolling stats over the previous 24h / 168h are computed on ``load.shift(1)``,
-  so the window ends at t-1 and never contains hour t itself.
 * Calendar features come from the Europe/Berlin clock (demand follows local time).
   Public holidays are the nationwide German ones only; Bundesland-specific days
   (Fronleichnam, Reformationstag, ...) are deliberately left out.
@@ -50,10 +48,6 @@ log = logging.getLogger(__name__)
 TARGET = "load_mw"
 
 LAG_HOURS: tuple[int, ...] = (1, 24, 48, 168)
-ROLLING_WINDOWS: tuple[int, ...] = (24, 168)
-ROLLING_STATS: tuple[str, ...] = ("mean", "std", "min", "max")
-# A rolling window still produces a value when a few hours are missing inside it.
-ROLLING_MIN_PERIODS_FRAC = 0.75
 
 DEFAULT_OUTPUT = PROJECT_ROOT / "data" / "processed" / "features.parquet"
 
@@ -69,21 +63,6 @@ def complete_hourly_index(index: pd.DatetimeIndex) -> pd.DatetimeIndex:
 def make_lag_features(load: pd.Series, lags: tuple[int, ...] = LAG_HOURS) -> pd.DataFrame:
     """``load_lag_k`` = value k hours before each row (requires a complete hourly index)."""
     return pd.DataFrame({f"load_lag_{k}": load.shift(k) for k in lags}, index=load.index)
-
-
-def make_rolling_features(
-    load: pd.Series,
-    windows: tuple[int, ...] = ROLLING_WINDOWS,
-    stats: tuple[str, ...] = ROLLING_STATS,
-) -> pd.DataFrame:
-    """Rolling stats of the *previous* ``w`` hours: window ends at t-1, never includes t."""
-    past = load.shift(1)
-    out: dict[str, pd.Series] = {}
-    for w in windows:
-        roll = past.rolling(window=w, min_periods=max(1, int(w * ROLLING_MIN_PERIODS_FRAC)))
-        for stat in stats:
-            out[f"load_roll_{stat}_{w}"] = getattr(roll, stat)()
-    return pd.DataFrame(out, index=load.index)
 
 
 def german_holidays(years: list[int] | range) -> holidays.HolidayBase:
@@ -138,10 +117,10 @@ def build_feature_frame(
 ) -> pd.DataFrame:
     """Assemble the modeling frame from ``[timestamp_utc, load_mw]`` + averaged weather.
 
-    With ``dropna=True`` (training) rows lacking the target or any lag/rolling
-    feature are removed - i.e. the first 168 hours and the hours right after a
-    gap. Weather NaNs are kept (tree models handle them; the serving phase
-    decides how to fill).
+    With ``dropna=True`` (training) rows lacking the target or any load lag are
+    removed - i.e. the first 168 hours and the hours that lie 1, 24, 48 or 168 h
+    after a missing one. Weather NaNs are kept (tree models handle them; the
+    serving phase decides how to fill).
     """
     if load.empty:
         raise ValueError("load frame is empty")
@@ -158,7 +137,6 @@ def build_feature_frame(
     parts = [
         series.rename(TARGET).to_frame(),
         make_lag_features(series),
-        make_rolling_features(series),
         make_calendar_features(index),
         make_weather_features(weather_avg, index),
     ]

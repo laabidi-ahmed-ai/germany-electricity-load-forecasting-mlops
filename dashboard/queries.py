@@ -90,9 +90,7 @@ def coverage(engine: Engine) -> dict[str, Any]:
         "first_actual": first,
         "last_actual": last,
         "n_hours": n_hours,
-        "expected_hours": expected,
         "completeness_pct": (100.0 * n_hours / expected) if expected else None,
-        "last_official": db.latest_timestamp(engine, db.LoadForecastOfficial, source=SOURCE_SMARD),
         "last_model_forecast": db.latest_timestamp(engine, db.LoadForecastModel),
     }
 

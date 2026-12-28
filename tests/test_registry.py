@@ -17,7 +17,7 @@ from config.settings import get_settings
 from src.data import db
 from src.features.horizons import DAY_AHEAD, select_features
 from src.models import evaluate, registry, train
-from src.models.baselines import BASELINE_FACTORIES
+from src.models.baselines import baseline_factories
 from tests.conftest import FAST_LGBM, synthetic_frame
 
 
@@ -44,7 +44,7 @@ def env(store, monkeypatch):
         df = store["frame"]
         cv = evaluate.cross_validate(
             df,
-            {**BASELINE_FACTORIES, "lightgbm": train.lightgbm_factory(FAST_LGBM)},
+            {**baseline_factories(DAY_AHEAD), "lightgbm": train.lightgbm_factory(FAST_LGBM)},
             DAY_AHEAD,
             n_splits=2,
             val_hours=24,

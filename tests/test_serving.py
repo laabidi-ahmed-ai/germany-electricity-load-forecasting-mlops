@@ -155,17 +155,13 @@ def test_served_features_never_contain_information_after_the_cutoff(seeded) -> N
 
 
 def test_nowcast_only_features_are_nan_for_the_served_hours(seeded) -> None:
-    """lag_1 / rolling stats of the target hours depend on unobserved load -> NaN, never used."""
+    """lag_1 of the target hours depends on unobserved load -> NaN, never used."""
     served, _, _ = build_serving_features(seeded, as_of="2024-01-20T23:00Z")
     nowcast_only = set(select_features(served.columns, NOWCAST)) - set(
         select_features(served.columns, DAY_AHEAD)
     )
-    assert "load_lag_1" in nowcast_only
+    assert nowcast_only == {"load_lag_1"}
     assert served.loc[served.index[1:], "load_lag_1"].isna().all()  # only hour 1 has lag_1
-    last = served.loc[served.index[-1]]
-    assert last[["load_lag_1", *[c for c in nowcast_only if c.endswith("_24")]]].isna().all()
-    # (168h rolling stats still compute - min_periods is 75% of the window - but they
-    # contain unobserved hours and are excluded for day-ahead just the same.)
 
 
 def _delete_load_hours(engine, start: str, hours: int) -> pd.DatetimeIndex:

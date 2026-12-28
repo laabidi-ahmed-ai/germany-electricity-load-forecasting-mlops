@@ -50,6 +50,3 @@ def baseline_factories(horizon: Horizon = DAY_AHEAD) -> dict[str, partial[Season
     """Same hour on the most recent day ``horizon`` allows, and same hour last week."""
     daily = 24 * math.ceil(max(horizon.min_lag_hours, 24) / 24)
     return {f"seasonal_naive_{k}": partial(SeasonalNaive, k) for k in (daily, 168)}
-
-
-BASELINE_FACTORIES = baseline_factories(DAY_AHEAD)

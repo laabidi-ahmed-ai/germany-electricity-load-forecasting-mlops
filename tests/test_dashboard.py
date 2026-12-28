@@ -271,9 +271,8 @@ def test_coverage(seeded: Engine) -> None:
     cov = q.coverage(seeded)
     assert cov["first_actual"] == START
     assert cov["last_actual"] == START + pd.Timedelta(hours=24 * DAYS - 1)
-    assert cov["n_hours"] == cov["expected_hours"] == 24 * DAYS
+    assert cov["n_hours"] == 24 * DAYS
     assert cov["completeness_pct"] == 100.0
-    assert cov["last_official"] == START + pd.Timedelta(hours=24 * (DAYS + 1) - 1)
     assert cov["last_model_forecast"] == LATEST_TARGET_END
 
 
@@ -285,7 +284,7 @@ def test_coverage_counts_gaps(seeded: Engine) -> None:
             )
         )
     cov = q.coverage(seeded)
-    assert cov["n_hours"] == 24 * DAYS - 1 and cov["expected_hours"] == 24 * DAYS
+    assert cov["n_hours"] == 24 * DAYS - 1
     assert cov["completeness_pct"] == pytest.approx(100 * (24 * DAYS - 1) / (24 * DAYS))
 
 

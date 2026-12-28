@@ -1,4 +1,4 @@
-"""Feature-engineering tests: exact lag/rolling semantics, calendar/DST, weather join,
+"""Feature-engineering tests: exact lag semantics, calendar/DST, weather join,
 time-based splits and - most importantly - a dedicated leakage test."""
 
 from __future__ import annotations
@@ -10,8 +10,6 @@ import pytest
 from src.data import db
 from src.features.build_features import (
     LAG_HOURS,
-    ROLLING_STATS,
-    ROLLING_WINDOWS,
     TARGET,
     WEATHER_COLUMNS,
     build_feature_frame,
@@ -26,7 +24,7 @@ N_HOURS = 24 * 30  # 30 days
 
 
 def ramp_load(start="2024-03-01", n=N_HOURS, *, seed=0) -> pd.DataFrame:
-    """Load = row position + noise, so lag/rolling values are exactly predictable."""
+    """Load = row position + noise, so every lag value is exactly predictable."""
     ts = pd.date_range(start, periods=n, freq="h", tz="UTC")
     rng = np.random.default_rng(seed)
     values = 50_000 + np.arange(n, dtype=float) * 10 + rng.normal(0, 100, n)
@@ -43,7 +41,7 @@ def weather(load) -> pd.DataFrame:
     return random_weather(load["timestamp_utc"], seed=1)
 
 
-# --- Lags & rolling ---
+# --- Lags ---
 def test_lags_are_exact_time_offsets(load) -> None:
     df = build_feature_frame(load, dropna=False)
     s = load.set_index("timestamp_utc")[TARGET]
@@ -74,35 +72,14 @@ def test_lags_are_time_based_not_row_based(load) -> None:
     assert np.isnan(df.loc["2024-03-10T12:00Z", TARGET])
 
 
-def test_rolling_windows_end_at_t_minus_1(load) -> None:
-    df = build_feature_frame(load, dropna=False)
-    s = load.set_index("timestamp_utc")[TARGET]
-    t = s.index[200]
-    for w in ROLLING_WINDOWS:
-        window = s.iloc[200 - w : 200]  # t-w .. t-1, excludes t
-        assert len(window) == w
-        assert df.loc[t, f"load_roll_mean_{w}"] == pytest.approx(window.mean())
-        assert df.loc[t, f"load_roll_std_{w}"] == pytest.approx(window.std())
-        assert df.loc[t, f"load_roll_min_{w}"] == pytest.approx(window.min())
-        assert df.loc[t, f"load_roll_max_{w}"] == pytest.approx(window.max())
-
-
-def test_rolling_max_never_sees_current_hour() -> None:
-    """With a strictly increasing series, roll_max at t must be < load at t."""
-    ts = pd.date_range("2024-01-01", periods=400, freq="h", tz="UTC")
-    inc = pd.DataFrame({"timestamp_utc": ts, TARGET: np.arange(400, dtype=float)})
-    df = build_feature_frame(inc)
-    for w in ROLLING_WINDOWS:
-        assert (df[f"load_roll_max_{w}"] < df[TARGET]).all()
-        assert (df[f"load_roll_max_{w}"] == df["load_lag_1"]).all()
-
-
 def test_dropna_removes_rows_without_full_history(load, weather) -> None:
     df = build_feature_frame(load, weather)
     assert len(df) == N_HOURS - max(LAG_HOURS)
-    load_derived = [c for c in df.columns if c.startswith(("load_lag_", "load_roll_"))]
-    assert len(load_derived) == 12
-    assert not df[[TARGET, *load_derived]].isna().any().any()
+    assert [c for c in df.columns if c.startswith("load_")] == [
+        TARGET,
+        *(f"load_lag_{k}" for k in LAG_HOURS),
+    ]
+    assert not df.filter(regex="^load_").isna().any().any()
 
 
 # --- Calendar ---
@@ -227,7 +204,7 @@ def test_no_feature_uses_weather_after_t(load, weather, t_pos: int) -> None:
 
 
 def test_leakage_test_has_teeth_past_values_do_propagate(load, weather) -> None:
-    """Sanity: changing the target at t-1 *must* change lag_1 and every rolling stat at t."""
+    """Sanity: changing the target at t-1 *must* change lag_1 at t."""
     base = build_feature_frame(load, weather, dropna=False)
     t = load["timestamp_utc"].iloc[400]
     bumped = load.copy()
@@ -235,9 +212,6 @@ def test_leakage_test_has_teeth_past_values_do_propagate(load, weather) -> None:
     after = build_feature_frame(bumped, weather, dropna=False)
 
     assert after.loc[t, "load_lag_1"] == pytest.approx(base.loc[t, "load_lag_1"] + 1e6)
-    for w in ROLLING_WINDOWS:
-        for stat in ("mean", "std", "max"):
-            assert after.loc[t, f"load_roll_{stat}_{w}"] != base.loc[t, f"load_roll_{stat}_{w}"]
     # Rows before t are untouched.
     _assert_rows_unchanged(base, after, t - pd.Timedelta(hours=1), feature_columns(base))
 
@@ -314,7 +288,7 @@ def test_feature_columns_excludes_target(load) -> None:
     cols = feature_columns(df)
     assert TARGET not in cols
     assert set(cols) == set(df.columns) - {TARGET}
-    assert len(cols) == len(LAG_HOURS) + len(ROLLING_WINDOWS) * len(ROLLING_STATS) + 12 + 5
+    assert len(cols) == len(LAG_HOURS) + 12 + 5  # lags, calendar, weather
 
 
 def test_empty_load_raises() -> None:
