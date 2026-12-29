@@ -9,6 +9,7 @@ import re
 import threading
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -37,7 +38,14 @@ from src.serving.forecast import (
     store_forecast,
     target_window,
 )
-from tests.conftest import fake_loaded_model, load_curve
+from tests.conftest import (
+    FLAGS_AFTER_V3,
+    V3_FEATURES,
+    StrictPyfunc,
+    StubPyfunc,
+    fake_loaded_model,
+    load_curve,
+)
 
 CITIES = (City("A", 50.0, 8.0), City("B", 52.0, 13.0))
 N_DAYS = 30
@@ -469,13 +477,53 @@ def test_make_day_ahead_forecast_uses_champion_and_served_features(
     assert result.issued_at.tzinfo is not None
 
 
-def test_forecast_refuses_model_with_different_features(seeded, day_ahead_features) -> None:
-    wrong = fake_model([*day_ahead_features, "load_lag_1"])
-    with pytest.raises(ValueError, match="train/serve feature mismatch"):
+@pytest.mark.parametrize(
+    "refused",
+    [
+        "price",  # not in the frame at all
+        "load_lag_1",  # in the frame, but not known yet when the forecast is made: leakage
+    ],
+)
+def test_forecast_refuses_a_missing_or_too_recent_input(
+    seeded, day_ahead_features, refused
+) -> None:
+    wrong = fake_model([*day_ahead_features, refused])
+    with pytest.raises(
+        ValueError, match=rf"train/serve feature mismatch: .* needs \['{refused}'\]"
+    ):
         make_day_ahead_forecast(seeded, wrong)
-    reordered = fake_model(list(reversed(day_ahead_features)))
-    with pytest.raises(ValueError, match="train/serve feature mismatch"):
-        make_day_ahead_forecast(seeded, reordered)
+
+
+def test_the_order_of_the_inputs_does_not_change_the_forecast(seeded, day_ahead_features) -> None:
+    as_of = LAST_ACTUAL - pd.Timedelta(days=5)
+
+    def forecast(features: list[str]) -> pd.Series:
+        """By a model that reads its inputs by position, with one weight per input."""
+        weights = np.array([day_ahead_features.index(f) + 1.0 for f in features])
+        by_position = SimpleNamespace(predict=lambda X: X.to_numpy(dtype="float64") @ weights)
+        model = fake_loaded_model(features, pyfunc=StrictPyfunc(features, by_position))
+        return make_day_ahead_forecast(seeded, model, as_of=as_of).frame["forecast_mw"]
+
+    pd.testing.assert_series_equal(
+        forecast(day_ahead_features[::-1]), forecast(day_ahead_features), rtol=1e-12
+    )
+
+
+def test_a_model_trained_before_the_new_flags_still_forecasts(seeded, caplog) -> None:
+    """v3 has 19 inputs, the frame offers 23: v3 gets its own, and one line names the others."""
+    v3 = fake_loaded_model(
+        V3_FEATURES,
+        version="3",
+        horizon=D_PLUS_1,
+        pyfunc=StrictPyfunc(V3_FEATURES, StubPyfunc()),
+    )
+    with caplog.at_level(logging.INFO, logger="src.models.registry"):
+        result = make_day_ahead_forecast(seeded, v3, as_of=pd.Timestamp("2024-01-20T05:00Z"))
+    assert list(result.frame.columns) == ["forecast_mw", *V3_FEATURES] and len(result.frame) == 24
+    (line,) = [r for r in caplog.records if r.name == "src.models.registry"]
+    assert line.levelname == "INFO" and line.getMessage() == (
+        f"germany-load-day-ahead:v3 was trained without these columns: {FLAGS_AFTER_V3}"
+    )
 
 
 def test_store_forecast_keeps_every_issue_with_its_weather(seeded, day_ahead_features) -> None:

@@ -18,7 +18,9 @@ from src.features.build_features import (
     feature_columns,
     make_calendar_features,
 )
-from tests.conftest import random_weather
+from src.features.horizons import D_PLUS_1, select_features
+from tests.conftest import FLAGS_AFTER_V3, V3_FEATURES, random_weather
+from tests.test_horizons import local_day
 
 N_HOURS = 24 * 30  # 30 days
 
@@ -114,6 +116,60 @@ def test_nationwide_german_holidays_only() -> None:
     )
     cal = make_calendar_features(idx)
     assert list(cal["is_holiday"]) == [1, 1, 0, 0, 1, 0]
+
+
+HOLIDAY_FLAGS = ["is_holiday", *FLAGS_AFTER_V3]
+
+
+@pytest.mark.parametrize(
+    ("day", "flags"),
+    [
+        ("2026-05-14", {"is_holiday"}),  # Ascension Day, always a Thursday
+        ("2026-05-15", {"is_bridge_day", "is_day_after_holiday"}),  # ... and the Friday after it
+        ("2023-10-02", {"is_bridge_day", "is_day_before_holiday"}),  # Monday before 3 October
+        ("2024-12-27", {"is_bridge_day", "is_day_after_holiday", "is_christmas_period"}),
+        # A Friday after a holiday, but 26 December is a holiday itself: no bridge day.
+        ("2025-12-26", {"is_holiday", "is_day_after_holiday", "is_christmas_period"}),
+        ("2024-03-31", {"is_day_before_holiday"}),  # Easter Sunday; the clocks change: 23 hours
+        ("2026-12-21", set()),
+        ("2026-12-22", {"is_christmas_period"}),
+        ("2026-12-24", {"is_day_before_holiday", "is_christmas_period"}),
+        ("2026-12-25", {"is_holiday", "is_day_before_holiday", "is_christmas_period"}),
+        ("2026-12-31", {"is_day_before_holiday", "is_christmas_period"}),  # of the next year
+        ("2027-01-01", {"is_holiday", "is_christmas_period"}),
+        ("2027-01-02", {"is_day_after_holiday", "is_christmas_period"}),  # a Saturday
+        ("2027-01-06", {"is_christmas_period"}),  # Epiphany: a holiday in three states only
+        ("2027-01-07", set()),
+    ],
+)
+def test_flags_of_the_days_around_a_holiday(day: str, flags: set[str]) -> None:
+    cal = make_calendar_features(local_day(day))[HOLIDAY_FLAGS]
+    assert (cal.dtypes == "int8").all()
+    # One distinct row: every hour of the Berlin day has the same flags.
+    assert cal.drop_duplicates().to_dict("records") == [{f: int(f in flags) for f in cal}]
+
+
+def test_flags_change_at_midnight_in_berlin() -> None:
+    hours = pd.date_range("2024-03-29", "2024-04-03", freq="h", tz="UTC")
+    before = make_calendar_features(hours)["is_day_before_holiday"]
+    flagged = local_day("2024-03-31")  # the day before Easter Monday
+    assert len(flagged) == 23 and list(before.index[before == 1]) == list(flagged)
+
+    # 22:00 UTC is 23:00 on 31 December, 23:00 UTC is already 1 January.
+    new_year = pd.DatetimeIndex(["2026-12-31T22:00Z", "2026-12-31T23:00Z"])
+    cal = make_calendar_features(new_year)
+    assert list(cal["is_day_before_holiday"]) == [1, 0] and list(cal["is_holiday"]) == [0, 1]
+
+
+def test_the_days_around_new_year_do_not_depend_on_the_length_of_the_frame() -> None:
+    """The training sees five years at once, the morning forecast about ten days."""
+    hours = pd.date_range("2021-03-01", "2027-01-31T22:00", freq="h", tz="UTC")
+    years = make_calendar_features(hours)
+    assert set(FLAGS_AFTER_V3) <= set(years.columns)
+    for year in range(2021, 2027):
+        for day in pd.date_range(f"{year}-12-15", f"{year + 1}-01-10"):
+            alone = make_calendar_features(local_day(f"{day:%Y-%m-%d}"))
+            pd.testing.assert_frame_equal(alone, years.loc[alone.index], check_freq=False)
 
 
 def test_cyclical_encodings_are_unit_circle_and_wrap() -> None:
@@ -288,7 +344,8 @@ def test_feature_columns_excludes_target(load) -> None:
     cols = feature_columns(df)
     assert TARGET not in cols
     assert set(cols) == set(df.columns) - {TARGET}
-    assert len(cols) == len(LAG_HOURS) + 12 + 5  # lags, calendar, weather
+    assert len(cols) == len(LAG_HOURS) + 16 + 5  # lags, calendar, weather
+    assert set(select_features(cols, D_PLUS_1)) == {*V3_FEATURES, *FLAGS_AFTER_V3}  # 19 + 4
 
 
 def test_empty_load_raises() -> None:

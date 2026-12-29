@@ -11,9 +11,12 @@ before t:
 * Lags ``load_lag_{k}`` = load at t-k hours (k in 1, 24, 48, 168). Computed on a
   complete hourly index, so a lag is always a true time offset, never "k rows ago"
   across a data gap.
-* Calendar features come from the Europe/Berlin clock (demand follows local time).
-  Public holidays are the nationwide German ones only; Bundesland-specific days
-  (Fronleichnam, Reformationstag, ...) are deliberately left out.
+* Calendar features come from the Europe/Berlin clock (demand follows local time) and are
+  known years ahead. Public holidays are the nationwide German ones only; Bundesland-specific
+  days (Fronleichnam, Reformationstag, ...) are deliberately left out. Four flags mark the
+  days around them: a bridge day, the day before and the day after a holiday, and the
+  Christmas period (22 December to 6 January). A flag is the same for all hours of a Berlin
+  day, and it does not depend on how much history the frame holds.
 * Weather at hour t is joined as-is (reanalysis in training, a forecast for t at
   serving time - see ``src.features.horizons`` for why that is not leakage).
 
@@ -41,7 +44,7 @@ from config.settings import PROJECT_ROOT, get_settings
 from src.data import db
 from src.data.weather_client import NATIONAL_COLUMNS as WEATHER_COLUMNS
 from src.data.weather_client import national_average
-from src.features.horizons import LOCAL_TZ, most_recent_load_lag
+from src.features.horizons import LOCAL_TZ, most_recent_load_lag, target_days
 
 log = logging.getLogger(__name__)
 
@@ -70,11 +73,38 @@ def german_holidays(years: list[int] | range) -> holidays.HolidayBase:
     return holidays.country_holidays("DE", years=list(years))
 
 
+def make_holiday_flags(days: pd.DatetimeIndex) -> pd.DataFrame:
+    """The public-holiday flags of each calendar day in ``days`` (naive midnights), as int8.
+
+    The day before and the day after a holiday are flagged on weekends and holidays too; a
+    bridge day is a working day. The holidays must cover the neighbours of the first and the
+    last day: 31 December is the day before a holiday of the *next* year, also in a frame that
+    ends there.
+    """
+    one_day = pd.Timedelta(days=1)
+    years = range((days.min() - one_day).year, (days.max() + one_day).year + 1)
+    holiday_dates = pd.DatetimeIndex(list(german_holidays(years)))
+
+    holiday = days.isin(holiday_dates)
+    before = (days + one_day).isin(holiday_dates)
+    after = (days - one_day).isin(holiday_dates)
+    monday, friday = days.dayofweek == 0, days.dayofweek == 4
+    christmas = ((days.month == 12) & (days.day >= 22)) | ((days.month == 1) & (days.day <= 6))
+    flags = {
+        "is_holiday": holiday,
+        "is_bridge_day": ((friday & after) | (monday & before)) & ~holiday,
+        "is_day_before_holiday": before,
+        "is_day_after_holiday": after,
+        "is_christmas_period": christmas,
+    }
+    return pd.DataFrame(flags, index=days).astype("int8")
+
+
 def make_calendar_features(index: pd.DatetimeIndex) -> pd.DataFrame:
     """Calendar features from the *local* (Europe/Berlin) clock + cyclical encodings."""
     local = index.tz_convert(LOCAL_TZ)
-    hol = german_holidays(range(local.year.min(), local.year.max() + 1))
-    local_dates = local.date
+    day = target_days(index)
+    flags = make_holiday_flags(day.unique())  # once per day, then the same for all its hours
 
     df = pd.DataFrame(index=index)
     df["hour"] = local.hour
@@ -82,7 +112,7 @@ def make_calendar_features(index: pd.DatetimeIndex) -> pd.DataFrame:
     df["month"] = local.month
     df["day_of_year"] = local.dayofyear
     df["is_weekend"] = (local.dayofweek >= 5).astype("int8")
-    df["is_holiday"] = np.fromiter((d in hol for d in local_dates), dtype="int8", count=len(index))
+    df[list(flags.columns)] = flags.loc[day].to_numpy()
 
     # Cyclical encodings so 23:00 is next to 00:00, Sunday next to Monday, Dec next to Jan.
     df["hour_sin"] = np.sin(2 * np.pi * df["hour"] / 24)

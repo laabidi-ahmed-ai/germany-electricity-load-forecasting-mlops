@@ -115,10 +115,13 @@ Every arrow is a scheduled job or an API call, and every part runs on a free tie
 
 **What a feature may know.** The forecast for tomorrow is normally issued at 05:40 UTC, when the newest known load is from about 04:00 UTC. Tomorrow's hours are 19 to 43 hours after that. So each hour of tomorrow is forecast only from load at least 48 hours before that hour, which also leaves 4 to 5 hours of slack for a late publication. One rule in `src/features/horizons.py` decides this by column name, for training and serving alike.
 
-**The 19 features:**
+**The 23 features:**
 - load at the same hour 2 days ago and 1 week ago (2);
 - calendar in Berlin time: hour, weekday, month, day of year, weekend, nationwide public holiday, and sine and cosine of hour, weekday and month (12);
+- the days around a nationwide holiday, also in Berlin time: bridge day (a Friday after a holiday or a Monday before one), day before a holiday, day after a holiday, and 22 December to 6 January (4) ([engineering log §16](engineering-log.md#16-bridge-days-the-days-around-a-holiday-and-christmas));
 - average weather of the five cities (5): measured in training, forecast in use.
+
+v3 and older models were trained without the four features for the days around a holiday, so v3 has 19. Every model keeps the features it was trained with and picks them by name. It is refused only if one of them is missing, or is a load value too recent for its horizon.
 
 **Simple rules first.** "Same hour 2 days ago" and "same hour last week" set the bar. "Same hour yesterday" is not used: for tomorrow's forecast it would be a leak.
 
@@ -137,7 +140,7 @@ Retraining here is a guarded pipeline, not online learning.
   - *Error:* the 7-day MAPE is above 4.0 % and the official forecast did no better on the same hours, or it is above 8.0 % whatever the official forecast did. A week that is hard for both is not decay ([log §10](engineering-log.md#10-a-hard-week-is-not-decay-the-error-trigger-now-checks-the-official-forecast)).
   - *Official forecast:* over 30 days, the model's MAE is more than 15 % above the official forecast's.
   - *Drift:* at least half of the monitored columns (the load lags and the weather), or the model's own predictions, moved by more than 0.25 (normed Wasserstein distance) from the same season in the training data. The limit was calibrated on past regime shifts, because Evidently's default flagged ordinary years.
-- **Champion and challenger.** A fired trigger trains a challenger. It is compared with the champion on data that arrived after the champion's training period, up to 14 days.
+- **Champion and challenger.** A fired trigger trains a challenger. It is compared with the champion on data that arrived after the champion's training period, up to 14 days. The challenger gets every feature that today's code builds for the horizon; the champion keeps the ones it was trained with. So this comparison also tests a new feature.
 - **Two gates.** The challenger replaces the champion only if its MAE is at least 3 % lower on that data **and** the cross-validation of its recipe beats every simple rule. The promoted model is that recipe refit on all data.
 - **Cooldown.** After a rejection, no new challenger for 7 days: daily retries of nearly the same comparison would sooner or later pass by luck.
 - **Check after promotion.** After 7 full days of live forecasts, both models are replayed on the same inputs. If the new one's MAE is more than 5 % higher, the old one is promoted back automatically, once.

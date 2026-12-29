@@ -1,9 +1,11 @@
 """Day-ahead forecast generation shared by the API and the batch job.
 
-Serving-time features come from the same code path as training - ``build_feature_frame``
-followed by ``select_features(<the champion's horizon>)`` - so train/serve parity is
-checked by name and order before every prediction. The only difference is the content
-of the weather columns (Open-Meteo forecast values where no reanalysis exists yet).
+Serving-time features come from the same code path as training, ``build_feature_frame``.
+Before every prediction, ``LoadedModel.check_features`` refuses a frame that lacks one of the
+champion's inputs, or has it only as a load column too recent for the champion's horizon. The
+champion then picks its inputs by name, so columns it was trained without do no harm. The only
+difference to training is the content of the weather columns (Open-Meteo forecast values where
+no reanalysis exists yet).
 
 The target window depends on the champion's horizon (``target_window``):
 
@@ -317,7 +319,7 @@ def make_day_ahead_forecast(
     served, last_actual, weather = build_serving_features(
         engine, weather_client=weather_client, horizon=model.horizon, hours=hours, as_of=as_of
     )
-    model.check_features(list(served.columns))  # exact train/serve feature parity
+    model.check_features(list(served.columns))  # every input is there, none is too recent
     X = served[model.features]
     pred = model.predict(X)
     if not np.isfinite(pred).all():

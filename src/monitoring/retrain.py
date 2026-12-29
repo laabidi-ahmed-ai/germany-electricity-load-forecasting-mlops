@@ -13,7 +13,9 @@ Champion / challenger, fair by construction: the holdout is data that arrived af
 the champion's ``train_end`` (capped at ``holdout_days``); with fewer than
 ``min_holdout_hours`` the comparison is skipped, because a champion cannot be
 dethroned on data it was trained on. The candidate is a LightGBM trained on everything
-before the holdout with the same day-ahead features. Two gates, in this order:
+before the holdout, for the champion's horizon. It gets every input that today's feature code
+builds and the horizon allows, the champion keeps the ones it was trained with: so this
+comparison tests a new input too. Two gates, in this order:
 
 1. the margin: its holdout MAE must be at least ``min_improvement_pct`` lower than the
    champion's (the anti-churn margin);

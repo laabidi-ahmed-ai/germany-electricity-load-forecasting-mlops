@@ -24,7 +24,13 @@ from src.features.build_features import TARGET
 from src.features.horizons import D_PLUS_1, DAY_AHEAD, select_features, target_days
 from src.monitoring import metrics, promotion, retrain
 from src.serving.forecast import build_serving_features, make_day_ahead_forecast, store_forecast
-from tests.conftest import fake_loaded_model, load_curve
+from tests.conftest import (
+    FLAGS_AFTER_V3,
+    V3_FEATURES,
+    StrictPyfunc,
+    fake_loaded_model,
+    load_curve,
+)
 from tests.test_observability import enabled, value
 from tests.test_registry import alias_version, env, store  # noqa: F401 - fixtures
 from tests.test_serving import _weather_rows
@@ -57,10 +63,12 @@ def make_world(
     previous_bias: float = -500.0,
     late_days: tuple[str, ...] = (),
     previous_horizon=D_PLUS_1,
+    previous_features: list[str] | None = None,
     as_pyfunc: Callable[[Stub, pd.DataFrame], Any] | None = None,
 ) -> SimpleNamespace:
     """``as_pyfunc(stub, features)`` turns each stub into the model object that predicts
-    (default: the stub itself), given the served feature frame it will be called with."""
+    (default: the stub itself), given the served feature frame it will be called with.
+    ``previous_features``: the inputs of v5 (default: all that its horizon allows)."""
     wrap = as_pyfunc or (lambda stub, X: stub)
     ts = pd.date_range(START, periods=24 * N_DAYS, freq="h", tz="UTC")
     load = load_curve(len(ts))
@@ -83,7 +91,7 @@ def make_world(
 
     served, _, _ = build_serving_features(engine, horizon=D_PLUS_1, as_of=ISSUE_DAYS[0])
     features = select_features(served.columns, D_PLUS_1)
-    previous_features = select_features(served.columns, previous_horizon)
+    previous_features = previous_features or select_features(served.columns, previous_horizon)
     new = fake_loaded_model(
         features,
         version="6",
@@ -567,6 +575,28 @@ def test_real_mlflow_models_replay_when_an_issue_has_no_stored_weather(
     report = check(w, act=True)
     assert report.verdict == promotion.INCONCLUSIVE and w.promoted == []
     assert events(engine).iloc[0]["decision"] == db.DECISION_INCONCLUSIVE
+
+
+def test_a_previous_champion_with_fewer_inputs_is_replayed_and_rolled_back(
+    engine, monkeypatch
+) -> None:
+    """v5 was trained before the new flags existed: 19 inputs, v6 has 23. Before, v5 was
+    refused here, so a promotion that brought new inputs could never be rolled back."""
+    w = make_world(
+        engine,
+        monkeypatch,
+        previous_features=V3_FEATURES,
+        as_pyfunc=lambda stub, X: StrictPyfunc(list(X.columns), stub),
+    )
+    assert w.previous.features == V3_FEATURES and len(V3_FEATURES) == 19
+    assert set(w.new.features) == {*V3_FEATURES, *FLAGS_AFTER_V3} and len(w.new.features) == 23
+
+    report = check(w, act=True)
+    assert report.comparison.n_compared == report.comparison.n_parity == WEEK_HOURS
+    assert report.verdict == promotion.ROLL_BACK and w.promoted == ["5"]
+    # v5 serves again, with the same code that builds the new flags.
+    result = make_day_ahead_forecast(engine, w.state["champion"], as_of=AS_OF_DUE)
+    assert result.model_version == "5" and result.features == V3_FEATURES
 
 
 # --- The verdict ---
