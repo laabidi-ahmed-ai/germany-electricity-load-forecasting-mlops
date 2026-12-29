@@ -16,7 +16,16 @@ from src.models import evaluate
 from src.monitoring import drift as drift_mod
 from src.monitoring import metrics, retrain
 from src.monitoring import performance as perf
-from tests.conftest import FAST_LGBM, fake_loaded_model, load_curve, random_weather
+from tests.conftest import (
+    FAST_LGBM,
+    FLAGS_AFTER_V3,
+    V3_FEATURES,
+    StrictPyfunc,
+    StubPyfunc,
+    fake_loaded_model,
+    load_curve,
+    random_weather,
+)
 
 N_DAYS = 40
 START = pd.Timestamp("2024-01-01T00:00Z")
@@ -1011,6 +1020,35 @@ def test_challenger_competes_on_the_champions_horizon(engine, cfg, monkeypatch) 
     out = retrain.run_champion_challenger(engine, champ, cfg, frame=frame)
     assert seen and set(seen) == {"d_plus_1"}
     assert out.decision in {"kept", "promoted (dry-run)", "promoted"}
+
+
+def test_a_challenger_gets_the_new_inputs_and_the_champion_keeps_its_own(
+    engine, cfg, monkeypatch
+) -> None:
+    """v3 has 19 inputs, the challenger all 23. Before, v3 was refused and nothing compared."""
+    frame = feature_frame(seed_db(engine, days=90, with_model=False))
+    v3 = fake_loaded_model(
+        V3_FEATURES,
+        version="3",
+        horizon=D_PLUS_1,
+        pyfunc=StrictPyfunc(V3_FEATURES, StubPyfunc(bias=3_000)),  # weak: the challenger wins
+        train_end=frame.index.max() - pd.Timedelta(days=5),
+    )
+    trained_on: list[list[str]] = []
+    real_fit = retrain.train.fit_model
+
+    def spy_fit(df, horizon, params=None):
+        model, cols = real_fit(df, horizon, params)
+        trained_on.append(cols)
+        return model, cols
+
+    monkeypatch.setattr(retrain.train, "fit_model", spy_fit)
+    calls = no_registry_writes(monkeypatch)
+    out = retrain.run_champion_challenger(engine, v3, cfg, frame=frame)
+    assert out.decision == "promoted" and calls["promoted"] == "9"
+    # The candidate on the holdout and the refit that is promoted: the same 23 inputs.
+    assert len(trained_on) == 2 and trained_on[0] == trained_on[1]
+    assert set(trained_on[0]) == {*V3_FEATURES, *FLAGS_AFTER_V3} and len(trained_on[0]) == 23
 
 
 # --- Logging + CLI ---

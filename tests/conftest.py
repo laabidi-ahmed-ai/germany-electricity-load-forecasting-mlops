@@ -343,6 +343,33 @@ def synthetic_frame(days: int = 45, seed: int = 0) -> pd.DataFrame:
     return build_feature_frame(load_df, weather)
 
 
+# The inputs of v3, in its order. It was trained before the flags for the days around a holiday
+# existed, and it must keep working with code that builds them.
+V3_FEATURES = [
+    "load_lag_48",
+    "load_lag_168",
+    "hour",
+    "day_of_week",
+    "month",
+    "day_of_year",
+    "is_weekend",
+    "is_holiday",
+    "hour_sin",
+    "hour_cos",
+    "dow_sin",
+    "dow_cos",
+    "month_sin",
+    "month_cos",
+    *WEATHER_COLUMNS,
+]
+FLAGS_AFTER_V3 = [
+    "is_bridge_day",
+    "is_day_before_holiday",
+    "is_day_after_holiday",
+    "is_christmas_period",
+]
+
+
 class StubPyfunc:
     """Stands in for an MLflow pyfunc model: last week's load (+ ``bias``)."""
 
@@ -351,6 +378,19 @@ class StubPyfunc:
 
     def predict(self, X: pd.DataFrame) -> np.ndarray:
         return X["load_lag_168"].to_numpy() + self.bias
+
+
+class StrictPyfunc:
+    """Passes a frame on to ``pyfunc`` only if it has exactly ``features``, in this order: like
+    LightGBM, which reads its inputs by position."""
+
+    def __init__(self, features: list[str], pyfunc: Any) -> None:
+        self.features = features
+        self.pyfunc = pyfunc
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        assert list(X.columns) == self.features
+        return self.pyfunc.predict(X)
 
 
 def fake_loaded_model(

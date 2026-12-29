@@ -15,10 +15,10 @@ import pytest
 
 from config.settings import get_settings
 from src.data import db
-from src.features.horizons import DAY_AHEAD, select_features
+from src.features.horizons import D_PLUS_1, DAY_AHEAD, select_features
 from src.models import evaluate, registry, train
 from src.models.baselines import baseline_factories
-from tests.conftest import FAST_LGBM, synthetic_frame
+from tests.conftest import FAST_LGBM, fake_loaded_model, synthetic_frame
 
 
 @pytest.fixture(scope="module")
@@ -121,6 +121,25 @@ def test_register_promote_export_and_load_from_db(env) -> None:
         champ.check_features([c for c in df.columns if c != "hour"])
     with pytest.raises(ValueError, match="missing model inputs"):
         champ.predict(df.drop(columns=["load_lag_24"]))
+
+
+def test_check_features_refuses_only_an_input_it_cannot_use(caplog) -> None:
+    """A D+1 model needs its inputs among the columns that D+1 allows; the rest is free."""
+    caplog.set_level("INFO", logger=registry.log.name)
+    model = fake_loaded_model(["load_lag_48", "hour"], version="3", horizon=D_PLUS_1)
+    model.check_features(["hour", "load_mw", "load_lag_48"])  # another order
+    assert caplog.messages == []
+    # An extra column is named once. load_lag_24 is not: D+1 does not allow it anyway.
+    model.check_features(["load_lag_24", "load_lag_48", "hour", "is_bridge_day"])
+    assert caplog.messages == [
+        "germany-load-day-ahead:v3 was trained without these columns: ['is_bridge_day']"
+    ]
+
+    with pytest.raises(ValueError, match=r"feature mismatch: \S+:v3 needs \['hour'\], not among"):
+        model.check_features(["load_lag_48", "is_bridge_day"])
+    leaking = fake_loaded_model(["load_lag_24", "hour"], version="4", horizon=D_PLUS_1)
+    with pytest.raises(ValueError, match=r":v4 needs \['load_lag_24'\], .* allowed for d_plus_1:"):
+        leaking.check_features(["load_lag_24", "load_lag_48", "hour"])
 
 
 def test_loading_uses_the_cache_and_detects_corruption(env) -> None:

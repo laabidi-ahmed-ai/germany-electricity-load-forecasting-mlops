@@ -96,14 +96,23 @@ class LoadedModel:
         return np.asarray(self.pyfunc.predict(X[self.features]), dtype="float64")
 
     def check_features(self, columns: list[str]) -> None:
-        """Assert the served frame exposes exactly the training features for this horizon."""
-        expected = select_features(columns, self.horizon)
-        if expected != self.features:
+        """Refuse a frame that lacks one of the model's inputs.
+
+        Only columns the horizon allows count, so a model whose input is a load column too
+        recent for its horizon is refused even if the frame has that column: this guard stops
+        leakage. Other columns and another order are fine, because ``predict`` picks the inputs
+        by name. So a model trained before a new feature existed keeps working next to it.
+        """
+        allowed = select_features(columns, self.horizon)
+        missing = [c for c in self.features if c not in allowed]
+        if missing:
             raise ValueError(
-                "train/serve feature mismatch:\n"
-                f"  model expects : {self.features}\n"
-                f"  serving offers: {expected}"
+                f"train/serve feature mismatch: {self.version_label} needs {missing}, not among "
+                f"the columns allowed for {self.horizon.name}: {allowed}"
             )
+        unused = [c for c in allowed if c not in self.features]
+        if unused:
+            log.info("%s was trained without these columns: %s", self.version_label, unused)
 
 
 # --- MLflow side: register / alias / load a version ---
