@@ -19,6 +19,7 @@ What broke, or turned out to be wrong, after the system went live, with the root
 | [13](#13-the-api-follows-champion-changes) | The API follows champion changes | No restart needed; `/health` says when data is stale |
 | [14](#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings) | Data quality | Weather checks, a daily gap scan, provider errors as warnings, single bad values left out |
 | [15](#15-every-load-value-kept) | Every load value kept | Migration `0004`: a value that SMARD replaces later is no longer lost. Its late corrections are read every night, and no past score changes |
+| [16](#16-bridge-days-the-days-around-a-holiday-and-christmas) | Bridge days and Christmas | Four new inputs: 4.0 % lower error over three test years, 65 % lower on bridge days. Older models keep working next to them |
 
 The system went live on 17 September 2026. Some problems only show up when a system runs unattended for weeks, so the approach was: **observe first, measure, then fix** — as long as a problem could not corrupt data. The ingest jobs are incremental and idempotent (each re-reads an overlap window before the last stored hour — 48 h of load, 7 days of archived weather — and upserts), so a re-run does not duplicate rows and a late or failed run mostly delays data: gaps inside the overlap window are repaired on the next run, and older holes by a daily gap scan (§14). Training, `bootstrap` and retrain runs are not idempotent: each one creates a new model version. That made it safe to leave the system alone and collect real evidence before changing anything.
 
@@ -508,3 +509,60 @@ It was then rehearsed on a Neon branch of production the same day, started from 
 | Live scores over 30, 90 and 180 days to 20 December 22:00 UTC, before and after the step | identical (the official forecast alone over 180 days: 1,843 MW) |
 | The way back (runbook, *Rollback*) | no corrected month left |
 | Reading the early values of 180 days, with 40 more values per hour in the history | 0.7 s |
+
+## 16. Bridge days, the days around a holiday, and Christmas
+
+**The problem.** The live model (v3) knows the nationwide holidays, but nothing about the days next to them. It has no input that tells the Friday after Ascension Day from any other Friday. In the three years to 7 November 2026, its recipe forecast too much load on every one of the 7 bridge days, by 4,257 MW on average. Its average error (MAE) was 4,355 MW on these days and 1,886 MW from 22 December to 6 January, against 1,412 MW on ordinary days.
+
+**The four inputs** (`make_holiday_flags` in `src/features/build_features.py`). Each one is 0 or 1 for a whole day in Berlin time. "Holiday" means the nine nationwide ones.
+
+| Input | It is 1 on |
+|---|---|
+| `is_bridge_day` | a Friday after a holiday or a Monday before one, if the day itself is not a holiday |
+| `is_day_before_holiday` | every day before a holiday, weekends and holidays included |
+| `is_day_after_holiday` | every day after a holiday, weekends and holidays included |
+| `is_christmas_period` | 22 December to 6 January |
+
+- **The turn of the year.** 31 December is the day before a holiday of the *next* year. The training sees five years at once, the morning forecast about ten days, and both must give the same flags. So the code looks up the holidays from one day before the frame to one day after it. A test builds every day from 15 December to 10 January alone and compares it with one long frame.
+- **Dropped:** a day counter for December. It was measured too and added nothing.
+
+**Older models keep working.** Until now a model was refused unless the columns were exactly those of its training, in the same order. The new columns alone would have stopped v3 in three places: the morning forecast, the comparison with a challenger, and the check after a promotion, which does the rollback (§12). Now a model is refused only if one of its inputs is missing, or is a load value too recent for its horizon. The second part stops leakage. Every model picks its inputs by name, and the log names the columns it was trained without.
+- **The retraining loop can judge new inputs.** The challenger gets all 23, v3 keeps its 19, and both are scored on the same hours. A model that the loop promotes also gets the check after 7 live days; one promoted by `bootstrap` does not.
+- **The way back has an order.** Old code cannot build the inputs of a newer model. So first promote the old version, then revert the code ([operations.md](operations.md)).
+
+**How the gain was measured** (29 December 2026, on a copy of the local database, with load up to 28 December 02:00 UTC). For each test period, the live training code trained one model with the four inputs and one without, on everything known before the period. The load is the early value of each hour (§15), the weather is the measured one. Every model was trained with four random seeds, and the tables show the average of the four errors. The intervals resample whole weeks, as in §11.
+
+| Test period | MAE without (MW) | MAE with (MW) | Lower by | 95 % interval |
+|---|---:|---:|---:|---:|
+| 8 November 2023 to 7 November 2024 | 1,466 | 1,401 | 4.4 % | 1.7 to 7.5 % |
+| 8 November 2024 to 7 November 2025 | 1,406 | 1,343 | 4.5 % | 2.2 to 7.0 % |
+| 8 November 2025 to 7 November 2026 | 1,537 | 1,487 | 3.2 % | 1.4 to 5.4 % |
+| **The three years together** | **1,469** | **1,411** | **4.0 %** | **2.6 to 5.4 %** |
+
+| Kind of day, in the three years | Days | MAE without (MW) | MAE with (MW) | Lower by |
+|---|---:|---:|---:|---:|
+| Bridge days | 7 | 4,355 | 1,531 | 65 % |
+| Other days before or after a holiday | 31 | 2,020 | 1,566 | 22 % |
+| 22 December to 6 January (with 2 of the bridge days) | 48 | 1,886 | 1,728 | 8 % |
+| The holidays themselves, outside this period | 18 | 1,565 | 1,598 | 2 % higher |
+| Ordinary days | 994 | 1,412 | 1,387 | 1.8 % (0.8 to 2.9 %) |
+
+**The year without a gain.** From 8 November 2022 to 7 November 2023 the inputs changed nothing overall: 2,046 MW without, 2,043 MW with (0.1 % lower, 95 % interval −0.9 to +1.2 %). Ordinary days were 1.4 % worse. The training data of that test held only one Christmas; whether that is the reason was not checked.
+
+**The rehearsal** (29 December 2026, on the same copy, with a temporary MLflow store). The old code trained a stand-in for v3 on the data up to 2 November.
+
+| Step | Result |
+|---|---|
+| The stand-in for v3 | 19 inputs, cross-validation MAE 1,500 MW (v3: 1,496 MW) |
+| Its forecasts for 8 mornings (193 hours), old code against new code | identical |
+| The retraining loop, forced, on 14 to 28 December | promoted: the challenger with 23 inputs had 4.8 % lower MAE (1,651 against 1,735 MW), and its cross-validation beat every simple rule |
+| The old code with the new model | refused: `train/serve feature mismatch` |
+| The stand-in promoted back, then the new code and the old code | the same 193 hours again, identical |
+| The check after 7 live days, for a model with 23 inputs as if promoted on 18 December | `CONFIRMED`: 168 of 168 hours replayed for both models, +0.7 % |
+| The same check with a margin of −100 %, to force a rollback | `ROLLED_BACK`: the stand-in serves again |
+
+**What is not proven yet.**
+- **No live forecast has used the inputs.** On 29 December 2026 the live model is still v3. The new model first has to win in the retraining loop by at least 3 % on the last 14 days, then to pass the check after 7 live days (§12). The first step is not certain: from 14 to 28 December, with the same training data for both, the inputs gained 3.4 to 8.0 %, depending on the random seed.
+- **On ordinary days the gain is small.** From 3 November to 21 December 2026, seven weeks without a holiday, there was none: the MAE was 1,589 MW with and without the inputs.
+- **The three years are not an independent test.** The inputs were chosen after looking at them. Only the days from 22 December 2026 on came later. Up to 28 December 02:00 UTC, the inputs lowered the MAE from 2,108 to 1,820 MW (official forecast: 1,828 MW). That is less than one week.
+- **Measured weather.** A live forecast only has a weather forecast. The backtest with the weather of each morning (§11) has not been run with the new inputs yet.

@@ -178,8 +178,17 @@ Any service that can send a scheduled HTTP POST works; these steps use
      "Previous Runs weather fetch failed: giving up on …", Open-Meteo was down, and the model
      code is not at fault. Run A and B again later, back to back, so that they see the same
      data. Other fetch errors are not outages (*Run the fair backtest*, below).
-  4. Merge only if B holds. Then promote: *bootstrap* from `main` with **skip_backfill** and
-     **promote** ticked (the promoting run skips the backtest).
+  4. Merge only if B holds. Then promote from `main`. Which way depends on the change:
+     - **Only the inputs change and the horizon stays** (a new column in
+       `src/features/build_features.py`; engineering log §16): let the retraining loop do it.
+       Actions → *monitor-retrain* → *Run workflow* → mode **force**, first with **dry_run**
+       ticked, then without. The champion keeps its own inputs, and both models are scored on
+       the same hours. A new model promoted this way gets the check after 7 live days, with
+       the automatic rollback; one promoted by *bootstrap* never does. Start both runs after
+       the day's own pass: every run records an event, a dry run too, so a run between 05:00
+       UTC and that pass takes its place.
+     - **Anything else** (how the model is trained, the horizon): *bootstrap* with
+       **skip_backfill** and **promote** ticked (the promoting run skips the backtest).
   5. Record the numbers in the engineering log, including the backtest: it is only in the Actions log,
      and those logs expire.
 
@@ -195,6 +204,11 @@ Any service that can send a scheduled HTTP POST works; these steps use
   by hand is never checked or undone by the monitor, and it ends a running cooldown. The
   monitor rolls back by itself in one case only: *Promotion policy*, below. A running API
   needs no restart: it serves the new champion within about a minute (next entry).
+
+  **If the code has to go back too, promote the old version first, then revert the code.** An
+  old model works with newer code, but a newer model does not work with old code that lacks one
+  of its inputs: the forecast then stops with `train/serve feature mismatch` (engineering log
+  §16).
 - **Read the API's `/health`.** It always answers HTTP 200: stale data is not a dead
   process, and the image's `curl -f` healthcheck would otherwise mark a working container
   unhealthy (and get it restarted by anything that restarts unhealthy containers). Read
