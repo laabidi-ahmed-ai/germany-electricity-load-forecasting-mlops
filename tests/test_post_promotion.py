@@ -21,7 +21,13 @@ from sqlalchemy.exc import OperationalError
 
 from src.data import db
 from src.features.build_features import TARGET
-from src.features.horizons import D_PLUS_1, DAY_AHEAD, select_features, target_days
+from src.features.horizons import (
+    D_PLUS_1,
+    D_PLUS_1_ESTIMATED,
+    DAY_AHEAD,
+    select_features,
+    target_days,
+)
 from src.monitoring import metrics, promotion, retrain
 from src.serving.forecast import build_serving_features, make_day_ahead_forecast, store_forecast
 from tests.conftest import (
@@ -89,7 +95,7 @@ def make_world(
     )
     db.upsert_dataframe(engine, db.WeatherHourly, _weather_rows(ts, "archive"))
 
-    served, _, _ = build_serving_features(engine, horizon=D_PLUS_1, as_of=ISSUE_DAYS[0])
+    served, *_ = build_serving_features(engine, horizon=D_PLUS_1, as_of=ISSUE_DAYS[0])
     features = select_features(served.columns, D_PLUS_1)
     previous_features = previous_features or select_features(served.columns, previous_horizon)
     new = fake_loaded_model(
@@ -479,6 +485,62 @@ def test_a_revision_that_flips_the_live_ranking_does_not_decide_the_verdict(
     assert c.new_live_mae > 1.05 * c.previous_mae  # live vs replay: "worse by more than 5 %"
     assert c.new_mae < c.previous_mae  # replay vs replay: v6 is better
     assert check(w, act=True).verdict == promotion.CONFIRMED and w.promoted == []
+
+
+class BothLags(Stub):
+    """Depends on the 48-hour lag too, the one that is estimated when the load is late."""
+
+    def predict(self, X: pd.DataFrame) -> np.ndarray:
+        return super().predict(X) + 0.5 * (X["load_lag_48"] - X["load_lag_168"]).to_numpy()
+
+
+def reissue_with_late_load(w, day: pd.Timestamp, days_late: int) -> None:
+    """Replace ``day``'s issue by the one made while the load ended ``days_late`` days too early.
+    The load is back in the table afterwards, as when SMARD publishes it later."""
+    newest = day + pd.Timedelta(hours=4) - pd.Timedelta(days=days_late)
+    later = db.read_table(w.engine, db.LoadActual, start=newest + pd.Timedelta(hours=1))
+    issued_at = day + pd.Timedelta(hours=5, minutes=40)
+    after = db.LoadActual.timestamp_utc > newest.to_pydatetime()
+    with w.engine.begin() as conn:
+        conn.execute(delete(db.LoadActual).where(after))
+        for table in (db.LoadForecastModel, db.LoadForecastModelWeather):
+            conn.execute(delete(table).where(table.issued_at == issued_at.to_pydatetime()))
+    result = make_day_ahead_forecast(w.engine, w.new, as_of=issued_at)
+    assert result.horizon == D_PLUS_1_ESTIMATED and result.last_actual == newest
+    result.issued_at = issued_at
+    store_forecast(w.engine, result)
+    db.upsert_dataframe(w.engine, db.LoadActual, later)
+    w.results[issued_at] = result
+
+
+def test_days_forecast_with_estimated_load_are_checked_like_any_other(engine, monkeypatch) -> None:
+    """The replay reads the load that came after the issue, the same for both models. So it does
+    not reproduce the live forecasts of these days, and the verdict is the one without an outage."""
+    w = make_world(engine, monkeypatch, as_pyfunc=lambda stub, X: BothLags(stub.bias))
+    without = compare(w)
+    outage = [pd.Timestamp(f"2024-01-{d}", tz="UTC") for d in (28, 29, 30)]
+    for n, day in enumerate(outage, start=1):  # the load stops, and every day it is a day older
+        reissue_with_late_load(w, day, days_late=n)
+
+    c = compare(w)
+    assert (c.n_days, c.n_hours, c.n_compared, c.dropped) == (7, WEEK_HOURS, WEEK_HOURS, {})
+    assert (c.new_mae, c.previous_mae) == (without.new_mae, without.previous_mae)
+    assert without.n_parity == WEEK_HOURS and without.new_live_mae == without.new_mae
+    assert c.n_parity == WEEK_HOURS - 3 * 24 + 6  # on the first day, 6 hours had all their load
+    assert c.new_live_mae != c.new_mae
+    report = check(w, act=True)
+    assert report.verdict == promotion.ROLL_BACK and w.promoted == ["5"]
+
+
+def test_an_outage_that_never_gets_its_load_leaves_the_hours_out(engine, monkeypatch) -> None:
+    w = make_world(engine, monkeypatch)
+    day = pd.Timestamp("2024-01-28", tz="UTC")
+    reissue_with_late_load(w, day, days_late=1)
+    never = pd.date_range(day - pd.Timedelta(hours=20), periods=6, freq="h")
+    with engine.begin() as conn:
+        conn.execute(delete(db.LoadActual).where(db.LoadActual.timestamp_utc.in_(list(never))))
+    c = compare(w)
+    assert c.dropped == {promotion.NO_LAG: 6} and c.n_compared == c.n_hours - 6
 
 
 def drop_stored_weather(w) -> None:

@@ -7,7 +7,8 @@ deploys with its lean requirements file.
 
 The scoring rule: every issue of a model forecast is stored, and an hour is scored with
 the latest issue made by that issue's deadline (``Horizon.issue_deadline``; for D+1,
-12:00 Berlin the day before). A late issue is kept but never scored. Each hour of a
+12:00 Berlin the day before). A late issue is kept but never scored. A forecast made with
+estimated load (``D_PLUS_1_ESTIMATED``) counts like any other. Each hour of a
 window is ``on_time``, ``late`` (issues exist, all after the deadline) or ``missing``
 (none); ``on_time_pct`` is the on-time share.
 
@@ -28,7 +29,7 @@ from sqlalchemy.engine import Engine
 
 from src.data import db
 from src.data.db import SOURCE_SMARD
-from src.features.horizons import HORIZONS
+from src.features.horizons import ISSUE_HORIZONS
 
 MIN_WINDOW_HOURS = 24  # fewer aligned hours than this -> a window is not judged
 WINDOWS_DAYS: tuple[int, ...] = (7, 30)  # the head-to-head windows monitoring and dashboard show
@@ -101,12 +102,12 @@ def _with_deadlines(model: pd.DataFrame) -> pd.DataFrame:
         return model.assign(
             deadline=pd.Series(dtype="datetime64[ns, UTC]"), on_time=pd.Series(dtype=bool)
         )
-    unknown = set(model["horizon"]) - set(HORIZONS)
+    unknown = set(model["horizon"]) - set(ISSUE_HORIZONS)
     if unknown:
         raise ValueError(f"stored forecasts have unknown horizons {sorted(unknown)}")
     deadline = pd.concat(
         [
-            HORIZONS[name].issue_deadline(rows["timestamp_utc"])
+            ISSUE_HORIZONS[name].issue_deadline(rows["timestamp_utc"])
             for name, rows in model.groupby("horizon")
         ]
     ).reindex(model.index)

@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.data import db
 from src.features.build_features import (
     LAG_HOURS,
     WEATHER_COLUMNS,
@@ -14,8 +15,10 @@ from src.features.build_features import (
 )
 from src.features.horizons import (
     D_PLUS_1,
+    D_PLUS_1_ESTIMATED,
     DAY_AHEAD,
     HORIZONS,
+    ISSUE_HORIZONS,
     NOWCAST,
     Horizon,
     excluded_features,
@@ -90,6 +93,13 @@ def test_registry_and_constants() -> None:
     assert D_PLUS_1.min_lag_hours == 48 and D_PLUS_1.calendar_day
     assert not DAY_AHEAD.calendar_day
     assert min(LAG_HOURS) == 1  # the frame really does contain the nowcast-only lag
+
+
+def test_the_estimated_label_has_a_deadline_but_is_no_horizon_of_a_model() -> None:
+    assert D_PLUS_1_ESTIMATED not in HORIZONS  # so nothing can be trained or registered for it
+    assert ISSUE_HORIZONS == {**HORIZONS, "d_plus_1_estimated": D_PLUS_1}
+    column = db.LoadForecastModel.__table__.c["horizon"]
+    assert all(len(name) <= column.type.length for name in ISSUE_HORIZONS)
 
 
 def test_calendar_day_d_plus_1_drops_the_24h_lag(frame) -> None:

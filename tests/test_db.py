@@ -138,6 +138,7 @@ def test_latest_timestamp_and_empty_table(engine, load_frame) -> None:
 
 def test_last_run_helpers_and_happened_today(engine) -> None:
     assert db.latest_issued_at(engine) is None and db.latest_event_at(engine) is None
+    assert db.latest_issue_times(engine) == {}
     issued = pd.Timestamp("2026-10-15T05:41Z")
     db.upsert_dataframe(
         engine,
@@ -154,6 +155,7 @@ def test_last_run_helpers_and_happened_today(engine) -> None:
         ),
     )
     assert db.latest_issued_at(engine) == issued
+    assert db.latest_issue_times(engine) == {"day_ahead": issued}
     db.insert_monitoring_event(
         engine, created_at=issued.to_pydatetime(), as_of=issued.to_pydatetime(), kind="check"
     )

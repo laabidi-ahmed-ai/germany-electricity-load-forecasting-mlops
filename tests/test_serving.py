@@ -113,7 +113,7 @@ def fake_model(features: list[str]) -> LoadedModel:
 
 @pytest.fixture
 def day_ahead_features(seeded) -> list[str]:
-    served, _, _ = build_serving_features(seeded, as_of=LAST_ACTUAL - pd.Timedelta(days=5))
+    served, *_ = build_serving_features(seeded, as_of=LAST_ACTUAL - pd.Timedelta(days=5))
     return select_features(served.columns, DAY_AHEAD)
 
 
@@ -134,7 +134,7 @@ def test_forecast_window_is_the_24_hours_after_the_last_actual() -> None:
 def test_served_features_equal_training_features_exactly(seeded) -> None:
     """Serve 'as of' a past hour; the same hours in the training frame must match bit-for-bit."""
     as_of = pd.Timestamp("2024-01-20T23:00Z")
-    served, last_actual, _ = build_serving_features(seeded, as_of=as_of)
+    served, last_actual, *_ = build_serving_features(seeded, as_of=as_of)
     assert last_actual == as_of
     assert list(served.index) == list(forecast_window(as_of))
 
@@ -151,20 +151,20 @@ def test_served_features_equal_training_features_exactly(seeded) -> None:
 def test_served_features_never_contain_information_after_the_cutoff(seeded) -> None:
     """Change the load *after* the as-of time: served day-ahead features must not move."""
     as_of = pd.Timestamp("2024-01-20T23:00Z")
-    base, _, _ = build_serving_features(seeded, as_of=as_of)
+    base, *_ = build_serving_features(seeded, as_of=as_of)
     cols = select_features(base.columns, DAY_AHEAD)
 
     later = db.read_load(seeded, start=as_of + pd.Timedelta(hours=1))
     later["load_mw"] += 1e6
     db.upsert_dataframe(seeded, db.LoadActual, later.assign(source="smard"))
 
-    after, _, _ = build_serving_features(seeded, as_of=as_of)
+    after, *_ = build_serving_features(seeded, as_of=as_of)
     pd.testing.assert_frame_equal(base[cols], after[cols], check_exact=True)
 
 
 def test_nowcast_only_features_are_nan_for_the_served_hours(seeded) -> None:
     """lag_1 of the target hours depends on unobserved load -> NaN, never used."""
-    served, _, _ = build_serving_features(seeded, as_of="2024-01-20T23:00Z")
+    served, *_ = build_serving_features(seeded, as_of="2024-01-20T23:00Z")
     nowcast_only = set(select_features(served.columns, NOWCAST)) - set(
         select_features(served.columns, DAY_AHEAD)
     )
@@ -194,7 +194,7 @@ def test_fill_short_gaps_bridges_short_runs_only() -> None:
 
 def test_one_missing_hour_is_interpolated_for_serving_only(seeded) -> None:
     (gap,) = _delete_load_hours(seeded, "2024-01-20T05:00Z", 1)  # t-24 for 2024-01-21T05
-    served, _, _ = build_serving_features(seeded, as_of="2024-01-20T23:00Z")
+    served, *_ = build_serving_features(seeded, as_of="2024-01-20T23:00Z")
     lag = served.loc[pd.Timestamp("2024-01-21T05:00Z"), "load_lag_24"]
     load = db.read_load(seeded).set_index("timestamp_utc")[TARGET]
     neighbours = load.loc[[gap - pd.Timedelta(hours=1), gap + pd.Timedelta(hours=1)]]
@@ -223,7 +223,7 @@ def test_calendar_day_window_follows_the_berlin_clock(day, hours, first_utc) -> 
     assert (w.tz_convert("Europe/Berlin").date == pd.Timestamp(day).date()).all()
 
 
-def test_d_plus_1_targets_tomorrow_and_refuses_stale_actuals() -> None:
+def test_d_plus_1_targets_tomorrow_and_refuses_actuals_over_a_week_old() -> None:
     issued = pd.Timestamp("2024-10-26T05:40Z")  # Saturday morning; Sunday has 25 hours
     w = target_window(D_PLUS_1, pd.Timestamp("2024-10-26T03:00Z"), issued)
     assert len(w) == 25 and w[0] == pd.Timestamp("2024-10-26T22:00Z")
@@ -231,9 +231,12 @@ def test_d_plus_1_targets_tomorrow_and_refuses_stale_actuals() -> None:
     assert target_window(DAY_AHEAD, pd.Timestamp("2024-10-26T03:00Z"), issued)[0] == (
         pd.Timestamp("2024-10-26T04:00Z")
     )
-    # Actuals ending 50 h before the last target hour: lag_48 cannot cover the whole day.
-    with pytest.raises(NoDataError, match="beyond the 48h cutoff of d_plus_1"):
-        target_window(D_PLUS_1, pd.Timestamp("2024-10-25T20:00Z"), issued)
+    # lag_48 cannot cover the whole day from 49 h on: the model estimates (test_late_load.py),
+    # but never the load one week before a target hour.
+    oldest = w[-1] - pd.Timedelta(hours=168)
+    assert target_window(D_PLUS_1, oldest, issued).equals(w)
+    with pytest.raises(NoDataError, match="beyond the 168h limit of d_plus_1"):
+        target_window(D_PLUS_1, oldest - pd.Timedelta(hours=1), issued)
 
 
 @pytest.mark.parametrize("hours", [0, 1, 23, 25, 999])
@@ -247,7 +250,7 @@ def test_d_plus_1_refuses_any_hours_but_the_default(hours: int) -> None:
 
 def test_d_plus_1_forecast_covers_the_next_local_day_without_the_24h_lag(seeded) -> None:
     as_of = pd.Timestamp("2024-01-20T05:00Z")  # issued Saturday morning, latest actual 05:00
-    served, last_actual, _ = build_serving_features(seeded, horizon=D_PLUS_1, as_of=as_of)
+    served, last_actual, *_ = build_serving_features(seeded, horizon=D_PLUS_1, as_of=as_of)
     assert list(served.index) == list(calendar_day_window(pd.Timestamp("2024-01-21")))
     assert last_actual == as_of
 
@@ -457,7 +460,7 @@ def test_forecast_weather_does_not_overwrite_archive(seeded) -> None:
 
 
 def test_missing_weather_without_client_gives_nan_weather_not_an_error(seeded) -> None:
-    served, _, _ = build_serving_features(seeded)  # target beyond the archive, no client
+    served, *_ = build_serving_features(seeded)  # target beyond the archive, no client
     assert served.filter(like="_de_avg").isna().all().all()
     assert served[["load_lag_24", "load_lag_168", "hour"]].notna().all().all()
 
@@ -688,8 +691,8 @@ def test_batch_once_per_day_skips_when_today_is_already_issued(
 
 
 def test_a_retry_makes_the_forecast_after_a_failed_run(seeded, monkeypatch, capsys) -> None:
-    """3 Dec 2026: SMARD's load was late, so the 05:40 run failed and the day was lost."""
-    served, _, _ = build_serving_features(seeded, as_of=LAST_ACTUAL - pd.Timedelta(days=5))
+    """The load is more than a week old, so the 05:40 run fails; then it arrives."""
+    served, *_ = build_serving_features(seeded, as_of=LAST_ACTUAL - pd.Timedelta(days=5))
     features = select_features(served.columns, D_PLUS_1)
     model = fake_loaded_model(features, version="7", horizon=D_PLUS_1)
     now = pd.Timestamp.now(tz="UTC").floor("h")  # D+1 targets tomorrow, seen from the real clock
@@ -700,9 +703,9 @@ def test_a_retry_makes_the_forecast_after_a_failed_run(seeded, monkeypatch, caps
 
     ts = pd.date_range(end=now, periods=24 * 12, freq="h")
     load = pd.DataFrame({"timestamp_utc": ts, TARGET: load_curve(len(ts)), "source": "smard"})
-    late = ts > now - pd.Timedelta(hours=60)
+    late = ts > now - pd.Timedelta(days=6)
     db.upsert_dataframe(seeded, db.LoadActual, load[~late])
-    with pytest.raises(NoDataError, match="beyond the 48h cutoff of d_plus_1"):
+    with pytest.raises(NoDataError, match="beyond the 168h limit of d_plus_1"):
         batch_forecast.main(scheduled_run)
     assert db.count_rows(seeded, db.LoadForecastModel) == 0
 

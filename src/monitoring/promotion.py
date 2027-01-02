@@ -85,12 +85,19 @@ champions' forecasts are rebuilt per issue of the new champion, from what that i
 * calendar: known for any hour.
 
 No leakage, in five steps. (1) A horizon-valid feature uses load at least ``min_lag_hours``
-old, and the live issue exists only because ``serving.forecast.target_window`` accepted it,
-so every lag it needs is stamped at or before that issue's latest actual. (2) The replay cuts
-load at the issue time anyway: a lag that would need later load is missing and the hour is
-dropped, never filled. (3) Weather comes only from the issue's own stored rows. (4) Both
-models' ``train_end`` must lie before the first scored hour, or the comparison is refused.
-(5) The actuals of the scored hours are used for scoring only.
+old, so every lag of a D+1 target hour is stamped before its issue. Usually it was known then;
+the exception is the next paragraph. (2) The replay cuts load at the issue time: a lag that
+would need later load is missing and the hour is dropped, never filled. (3) Weather comes only
+from the issue's own stored rows. (4) Both models' ``train_end`` must lie before the first
+scored hour, or the comparison is refused. (5) The actuals of the scored hours are used for
+scoring only.
+
+Days with estimated load. When SMARD's load is late, the live forecast reads the champion's own
+estimates of the missing hours (``serving.forecast``, horizon name ``D_PLUS_1_ESTIMATED``). The
+replay does not rebuild these estimates: it reads the real load of those hours, which SMARD
+published only *after* the issue. So on such days both replays know more than the live forecast
+did, and their errors are not live errors. It is the same load for both models, and it is used
+only to compare them, so the verdict stays fair. An hour whose load never came is dropped.
 
 Why both are replayed. ``load_actual`` keeps one value per hour, the newest one. SMARD changes a
 value for about two days, and once more about ten weeks after its month has ended; the ingest
@@ -108,8 +115,8 @@ read the same revisions, and the scored hours keep their early value (``src.moni
 Parity is kept as information, not a gate: how many hours the new champion's replay
 reproduces its stored forecast within ``PARITY_TOLERANCE_MW``, the largest difference, and
 the new champion's live MAE next to its replayed MAE on the same hours, so the effect of the
-revisions is visible. An exact replay would read, for each hour, the newest value in
-``load_actual_revision`` with ``ingested_at`` up to the issue's ``issued_at``
+revisions and of estimated load is visible. An exact replay would read, for each hour, the
+newest value in ``load_actual_revision`` with ``ingested_at`` up to the issue's ``issued_at``
 (docs/engineering-log.md §15).
 
 Report only (reads the database, writes nothing; any two exported versions of one horizon)::
@@ -379,13 +386,14 @@ def _last_hour_of(days: pd.DatetimeIndex) -> pd.DatetimeIndex:
 def replay_features(
     engine: Engine, scored: pd.DataFrame, horizon: Horizon
 ) -> tuple[pd.DataFrame, pd.Series]:
-    """The feature rows each scored hour's issue could build, and why some cannot be rebuilt.
+    """The feature rows of each scored hour's issue, and why some cannot be rebuilt.
 
     ``scored`` has ``timestamp_utc`` and ``issued_at`` (one row per hour). Returns the feature
     rows that were built (an issue without stored weather builds none), indexed by hour, and,
     per scored hour, ``None`` or the reason it is not replayable (``NO_WEATHER``, ``NO_LAG``).
     Per issue: load stamped at or before the issue time, the weather rows stored with that
-    issue, nothing else.
+    issue, nothing else. Load that SMARD published only after the issue is in there too: then the
+    issue itself read estimates (see the module).
 
     The rows keep the dtypes the feature code gives them, as serving does: never reindexed
     onto hours that were not built, whose NaN rows would turn the integer calendar columns
@@ -543,7 +551,8 @@ def compare_on_live_hours(
             )
 
     # Only hours that cannot be rebuilt are left out. A replay that differs from the stored
-    # forecast is kept: both models read the same (possibly revised) inputs.
+    # forecast is kept: both models read the same inputs (possibly revised, or real load where
+    # the issue read estimates).
     features, reasons = replay_features(engine, hours, new.horizon)
     out.dropped = {str(k): int(v) for k, v in reasons.dropna().value_counts().items()}
     keep = reasons.isna().to_numpy()

@@ -28,7 +28,7 @@ if str(PROJECT_ROOT) not in sys.path:
 from config.settings import get_settings  # noqa: E402
 from dashboard import queries as q  # noqa: E402
 from src.data.db import EVENT_CHECK, EVENT_POST_PROMOTION, EVENT_RETRAIN  # noqa: E402
-from src.features.horizons import D_PLUS_1, DAY_AHEAD  # noqa: E402
+from src.features.horizons import D_PLUS_1, D_PLUS_1_ESTIMATED, DAY_AHEAD  # noqa: E402
 
 log = logging.getLogger(__name__)
 
@@ -293,6 +293,8 @@ def panel_forecast(frame: pd.DataFrame, tz: str) -> None:
                 f"official MAE {fmt_mw(official_mae)}"
             )
     st.caption(text)
+    if window["horizon"].iloc[0] == D_PLUS_1_ESTIMATED:
+        st.caption("SMARD's load was late, so the model estimated the missing hours itself.")
 
 
 def panel_accuracy(acc: dict[str, Any], head: dict[str, Any], days: int, tz: str) -> None:

@@ -13,15 +13,16 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+import streamlit as st
 from packaging.requirements import Requirement
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 from sqlalchemy.engine import Engine
 from sqlalchemy.exc import OperationalError
 
 from config.settings import PROJECT_ROOT
 from dashboard import queries as q
 from src.data import db
-from src.features.horizons import D_PLUS_1, DAY_AHEAD, LOCAL_TZ
+from src.features.horizons import D_PLUS_1, D_PLUS_1_ESTIMATED, DAY_AHEAD, LOCAL_TZ
 from src.models.evaluate import compute_metrics
 
 START = pd.Timestamp("2024-01-01T00:00Z")
@@ -378,6 +379,24 @@ def test_forecast_caption_does_not_mention_actuals_before_there_are_any(
     assert forecast_caption(run_app(seeded, monkeypatch)) == (
         "Issued 2024-01-10 07:40 · on time (deadline 2024-01-10 12:00) · 24 hours"
     )
+
+
+def test_the_page_says_when_the_model_estimated_late_load(
+    seeded: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    note = "SMARD's load was late, so the model estimated the missing hours itself."
+    at = run_app(seeded, monkeypatch)
+    assert note not in [c.value for c in at.caption]
+    normal = q.deadline_status(q.latest_forecast_frame(seeded).dropna(subset=["model_mw"]))
+
+    with seeded.begin() as conn:  # the shown issue and the ones before it
+        conn.execute(update(db.LoadForecastModel).values(horizon=D_PLUS_1_ESTIMATED))
+    st.cache_data.clear()
+    at = run_app(seeded, monkeypatch)
+    assert [c.value for c in at.caption].count(note) == 1
+    assert "on time (deadline 2024-01-10 12:00)" in forecast_caption(at)
+    window = q.latest_forecast_frame(seeded).dropna(subset=["model_mw"])
+    assert q.deadline_status(window) == normal and len(q.scored_hours(window)) == 1
 
 
 def test_a_late_reissue_is_kept_but_never_scored(seeded: Engine) -> None:

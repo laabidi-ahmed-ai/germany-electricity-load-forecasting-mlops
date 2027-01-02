@@ -163,6 +163,7 @@ def test_forecast_metrics_only_count_a_stored_forecast() -> None:
         issued_at=pd.Timestamp("2026-10-16T05:41Z"),
         last_actual=pd.Timestamp("2026-10-16T03:00Z"),
         deadline_margin_hours=4.3,  # due 10:00 UTC (summer time on 16 Oct)
+        estimated_hours=0,
     )
     forecast_metrics(m, result, dry_run=True)  # a dry run is not an issue
     m.flush()
@@ -176,6 +177,13 @@ def test_forecast_metrics_only_count_a_stored_forecast() -> None:
     assert value(got, "forecast.hours") == 24
     assert value(got, "forecast.data_age_hours") == pytest.approx(2 + 41 / 60)
     assert value(got, "forecast.deadline_margin_hours", model_version="v1") == 4.3
+    assert value(got, "forecast.estimated_hours", model_version="v1") == 0  # sent when 0, too
+
+    m, rec = enabled("forecast")
+    result.estimated_hours = 24  # SMARD's load was late
+    forecast_metrics(m, result, dry_run=False)
+    m.flush()
+    assert value(rec.metrics(), "forecast.estimated_hours", model_version="v1") == 24
 
 
 def test_monitor_metrics_accuracy_drift_triggers_and_decision() -> None:

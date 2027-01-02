@@ -1,13 +1,14 @@
 # Daily day-ahead forecast: champion model (from the DB export) -> load_forecast_model.
-# Refreshes actuals itself, so it never forecasts on stale data (docs/design.md §2).
+# Refreshes actuals itself, so it forecasts with the newest load there is (docs/design.md §2).
 #
 # Started at 05:40, 07:40 and 09:40 UTC by an external scheduler calling workflow_dispatch
 # (docs/operations.md). The 05:40 run normally makes the forecast. The other two are retries:
-# if it failed, for example because SMARD's load was late, they try again before the forecast's
-# deadline, 12:00 Berlin (11:00 UTC in winter, 10:00 UTC in summer). GitHub's own cron ran
-# this job 5-8 h late every day, so the cron below is only a backup. --once-per-day turns
-# every run into a no-op once today's forecast exists. monitor-retrain starts when this
-# workflow completes.
+# if it failed, they try again before the forecast's deadline, 12:00 Berlin (11:00 UTC in
+# winter, 10:00 UTC in summer). If SMARD's load was late, the 05:40 run forecasts with load
+# that the model estimated, and a retry replaces that forecast once the real load is there.
+# GitHub's own cron ran this job 5-8 h late every day, so the cron below is only a backup.
+# --once-per-day turns every run into a no-op once a normal forecast exists for today.
+# monitor-retrain starts when this workflow completes.
 name: forecast
 
 on:
@@ -52,7 +53,8 @@ jobs:
         uses: ./.github/actions/setup
 
       # A failed refresh (e.g. Open-Meteo down) still forecasts from what is stored, and
-      # the job still ends red. batch_forecast refuses stale or gappy load and fetches
+      # the job still ends red. If load is missing, batch_forecast lets the model estimate it, and
+      # refuses only without the load one week before tomorrow (engineering log §17). It fetches
       # missing target-day weather itself; if that fetch fails or is invalid, it forecasts
       # with the stored weather (NaN where missing) - weather never stops it (engineering log §14).
       - name: Refresh actuals + weather (incremental ingest)
