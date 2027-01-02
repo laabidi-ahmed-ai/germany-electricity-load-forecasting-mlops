@@ -14,16 +14,16 @@
 | Average error | Hours | My model | Official forecast | Difference |
 |---|---:|---:|---:|---:|
 | **Live**, 30 days to 21 Dec 2026 | 645 | **1,736&nbsp;MW**<br>2.90&nbsp;% | 2,443&nbsp;MW<br>3.97&nbsp;% | **28.9&nbsp;% lower** |
-| **Backtest**, one year to 6 Nov 2026 | 8,735 | **1,590&nbsp;MW**<br>2.99&nbsp;% | 2,039&nbsp;MW<br>3.84&nbsp;% | **22.0&nbsp;% lower** |
+| **Backtest**, one year to 29 Dec 2026 | 8,740 | **1,521&nbsp;MW**<br>2.85&nbsp;% | 2,096&nbsp;MW<br>3.92&nbsp;% | **27.4&nbsp;% lower** |
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/live-record-dark.png">
   <img alt="Daily live forecast error from 4 November to 21 December 2026: my model averages 2.73 %, the official forecast 3.73 %" src="docs/images/live-record-light.png">
 </picture>
 
-- **A fair comparison.** Same hours, same task, and my forecast counts only if it was issued before the noon auction. The backtest replays each morning with the weather forecast that existed then (95 % interval: 15.9 to 27.8 % lower).
-- **Far better than a simple rule.** The error is 47 % lower than "same hour last week", and the model wins all 12 months of the cross-validation.
-- **Not perfect.** In the 7 days to 21 December the official forecast was slightly better (1,460 against 1,516 MW). The backtest also reads load values that SMARD corrected later, which flatters it, so the live row is the stricter test. All limits: [docs/results.md](docs/results.md).
+- **A fair comparison.** Same hours, same task, and my forecast counts only if it was issued before the noon auction. The backtest replays each morning with the weather forecast that existed then (95 % interval: 20.7 to 33.7 % lower). It uses the code of v4, the live model since 1 January 2027. The live row and the chart are the record of v3, the model before it.
+- **Far better than a simple rule.** In v4's cross-validation, the error is 50.6 % lower than "same hour last week", and the model wins all 12 months.
+- **Not perfect.** In the 7 days to 21 December the official forecast was slightly better (1,460 against 1,516 MW). The backtest hours up to June 2026, half of the year, still use load values that SMARD corrected later. That flatters the model, so the live row is the stricter test. All limits: [docs/results.md](docs/results.md).
 
 ## How it works
 
@@ -45,8 +45,8 @@ GitHub Actions runs every job, so no computer of mine has to stay on. A LightGBM
 
 ## What makes it different
 
-- **I lowered my own headline.** My first backtest said 25.2 %, but it used measured weather, which no real forecast has. I rebuilt it with the weather forecast that existed each morning and got 22.0 %. Details: [the fair backtest](docs/engineering-log.md#11-the-fair-backtest-each-issue-replayed-with-the-weather-it-had)
-- **Retraining has guardrails.** A new model must beat the live one by 3 % on data neither has seen, and its recipe must beat the simple rules. If it still does worse once live, it is rolled back. So far the system has trained 8 challengers on its own and rejected all 8. Details: [the promotion policy](docs/engineering-log.md#12-the-promotion-policy-a-cv-gate-a-cooldown-and-a-check-on-the-live-record)
+- **I lowered my own headline.** My first backtest said 25.2 %, but it used measured weather, which no real forecast has. I rebuilt it with the weather forecast that existed each morning and got 22.0 %. The table now says 27.4 %. On the same days the old inputs give 24.6 %, so the new holiday inputs bring 2.8 points. The rest is not from the inputs: the year is different, and so are some load values. Details: [the fair backtest](docs/engineering-log.md#11-the-fair-backtest-each-issue-replayed-with-the-weather-it-had), [the new inputs](docs/engineering-log.md#16-bridge-days-the-days-around-a-holiday-and-christmas)
+- **Retraining has guardrails.** A new model must beat the live one by 3 % on data neither has seen, and its recipe must beat the simple rules. If it still does worse once live, it is rolled back. So far the system has trained ten challengers on its own. It rejected nine and promoted the tenth, v4, on 1 January 2027: I added the new inputs, the system decided. The check on v4's first live days is still open. Details: [the promotion policy](docs/engineering-log.md#12-the-promotion-policy-a-cv-gate-a-cooldown-and-a-check-on-the-live-record)
 - **Real production problems, solved.** GitHub's scheduler ran the jobs 4 to 8 hours late, a new pandas release silently broke the drift check while every job stayed green, and the weather provider went down for hours. Each has a root cause and a fix. Details: [the incident log](docs/engineering-log.md#2-incident-log)
 - **Nothing leaks from the future.** Each hour of tomorrow is forecast only from load at least 48 hours before that hour, and tests check this rule.
 - **Safe to change.** More than 590 tests, 94 % test coverage (lines and branches together), locked dependencies for every scheduled job, CI and Docker, database migrations tested in CI on a real Postgres and rehearsed on a copy of production, and alerts on what the jobs do, not only on crashes.
@@ -89,7 +89,7 @@ Without `make`, use the commands in the [Makefile](Makefile). To run your own co
 
 ## Limits and next steps
 
-- The model knows nationwide holidays only. Its worst day of the backtest year was Corpus Christi, a holiday in some states. Next: Christmas, bridge days and regional holidays.
+- The model knows the nationwide holidays and the days around them, but no regional holidays. When I repeated the backtest on my computer, the day it lost most against the official forecast was Corpus Christi, a holiday in some states only. Next: regional holidays.
 - The forecast needs fresh load from SMARD. 3 of the 30 days to 21 December had no forecast on time, each time because that load was late. The job now tries up to three times before noon, but a long outage still loses the day. Later: a fallback model that needs only older load.
 - It gives one number per hour. Later: prediction intervals, a deep-learning comparison, and separate forecasts for Germany's four grid areas.
 
