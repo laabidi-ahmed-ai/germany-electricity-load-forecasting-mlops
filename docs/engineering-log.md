@@ -6,7 +6,7 @@ What broke, or turned out to be wrong, after the system went live, with the root
 |---|---|---|
 | [1](#1-githubs-scheduler-ran-the-daily-jobs-48-hours-late) | GitHub's scheduler ran the daily jobs 4–8 hours late | External scheduler, chained jobs, once-per-day guards |
 | [2](#2-incident-log) | Incident log | Every incident with cause and fix |
-| [3](#3-the-retraining-loop-exercised-on-live-data) | The retraining loop on live data | Eight challengers trained, none good enough to replace the live model |
+| [3](#3-the-retraining-loop-exercised-on-live-data) | The retraining loop on live data | Ten challengers trained: nine rejected, the tenth promoted (v4, 1 January 2027) |
 | [4](#4-alerting-from-github-e-mails-me-on-a-crash-to-monitors-on-what-the-jobs-do) | Alerting | Monitors on what the jobs do, not only on crashes |
 | [5](#5-from-the-next-24-hours-to-the-official-task-the-calendar-day-d1-champion) | From "the next 24 hours" to the official task | The model now forecasts tomorrow's calendar day |
 | [6](#6-locked-dependencies-a-new-release-can-no-longer-change-production) | Locked dependencies | A new library release can no longer change production |
@@ -14,12 +14,12 @@ What broke, or turned out to be wrong, after the system went live, with the root
 | [8](#8-leftover-timescaledb-hypertables-converted-to-plain-tables) | Leftover TimescaleDB tables | Migration `0002`, rehearsed on a copy of production |
 | [9](#9-every-issued-forecast-kept-only-on-time-forecasts-scored) | Every issued forecast kept | Migration `0003`; only on-time forecasts are scored |
 | [10](#10-a-hard-week-is-not-decay-the-error-trigger-now-checks-the-official-forecast) | A hard week is not decay | The error trigger also looks at the official forecast |
-| [11](#11-the-fair-backtest-each-issue-replayed-with-the-weather-it-had) | The fair backtest | The headline went from 25.2 % to an honest 22.0 % |
+| [11](#11-the-fair-backtest-each-issue-replayed-with-the-weather-it-had) | The fair backtest | The headline went from 25.2 % to an honest 22.0 % (November 2026; newer run in §16) |
 | [12](#12-the-promotion-policy-a-cv-gate-a-cooldown-and-a-check-on-the-live-record) | The promotion policy | Two gates, a cooldown and an automatic rollback |
 | [13](#13-the-api-follows-champion-changes) | The API follows champion changes | No restart needed; `/health` says when data is stale |
 | [14](#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings) | Data quality | Weather checks, a daily gap scan, provider errors as warnings, single bad values left out |
 | [15](#15-every-load-value-kept) | Every load value kept | Migration `0004`: a value that SMARD replaces later is no longer lost. Its late corrections are read every night, and no past score changes |
-| [16](#16-bridge-days-the-days-around-a-holiday-and-christmas) | Bridge days and Christmas | Four new inputs: 4.0 % lower error over three test years, 65 % lower on bridge days. Older models keep working next to them |
+| [16](#16-bridge-days-the-days-around-a-holiday-and-christmas) | Bridge days and Christmas | Four new inputs: 4.0 % lower error over three test years, 65 % lower on bridge days. With them, the retraining loop promoted its first model, v4, on 1 January 2027. Its check on live days is still open |
 
 The system went live on 17 September 2026. Some problems only show up when a system runs unattended for weeks, so the approach was: **observe first, measure, then fix** — as long as a problem could not corrupt data. The ingest jobs are incremental and idempotent (each re-reads an overlap window before the last stored hour — 48 h of load, 7 days of archived weather — and upserts), so a re-run does not duplicate rows and a late or failed run mostly delays data: gaps inside the overlap window are repaired on the next run, and older holes by a daily gap scan (§14). Training, `bootstrap` and retrain runs are not idempotent: each one creates a new model version. That made it safe to leave the system alone and collect real evidence before changing anything.
 
@@ -78,7 +78,8 @@ The guarded retraining path ran for real in October:
 - Each time a **challenger was trained** and compared with the champion on hours neither had trained on. It did not beat the champion by the required 3 % margin, so the **champion (v1) was kept** and the decision was logged to MLflow and the events table.
 - Both forecasts were worse in that period: the official forecast's 7-day MAPE reached 4.75 %, against 3.94 % for the model. A week that is hard for everyone, rather than a model that has gone stale, is exactly the case the anti-churn margin exists for: retraining on it would not have helped.
 - The same comparison was re-run every day (five "kept" between 5 and 11 October). That repetition is itself a risk; the cooldown of §12 now spaces it out.
-- **December:** triggers fired again, with the cooldown in place. Three challengers were trained, on 4, 11 and 18 December: exactly one a week instead of one a day. None replaced v3. Up to 21 December 2026 the loop has trained eight challengers on its own and rejected all eight; v2 and v3 were promoted by hand (§5, §7).
+- **December:** triggers fired again, with the cooldown in place. Four challengers were trained, on 4, 11, 18 and 25 December: exactly one a week instead of one a day. None replaced v3. The last of them, the ninth since October, had 2.1 % lower MAE than v3, less than the 3 % it needs.
+- **1 January 2027:** the tenth challenger, the first that a regular pass trained with the four inputs of §16, was compared with v3. It had 8.2 % lower MAE than v3 and was promoted: v4. So the loop has trained ten challengers on its own, rejected nine and promoted one. v2 and v3 were promoted by hand (§5, §7).
 
 ## 4. Alerting: from "GitHub e-mails me on a crash" to monitors on what the jobs do
 
@@ -104,7 +105,7 @@ Setup and the exact monitor queries: [observability.md](observability.md). Witho
 
 **What was built.** A second horizon, `d_plus_1`: every morning, all of tomorrow 00:00–24:00 Berlin time (23 or 25 hours on clock-change days). Tomorrow's hours are 19–43 h after the latest actual, so `load_lag_24` would be leakage and is dropped; the information cutoff is 48 h, leaving 4–5 h of slack for a late SMARD publication, and the forecast refuses to run if the latest actual is too old to cover the whole day. Serving, retraining, drift monitoring and the backtest all follow the **champion's** horizon. Building it surfaced two details worth knowing: "same hour yesterday" is itself a leaking *baseline* for D+1 (replaced by "same hour 2 days ago"), and computing "tomorrow" as "midnight + 24 h" picks the wrong day on the autumn clock change (fixed with calendar dates, and tested).
 
-**How it was decided.** Changing the task is a product decision, not something the automatic retraining should do, so the model was first trained in an *evaluate-only* run (`bootstrap` with `horizon=d_plus_1`, `promote` off) and judged on evidence: does it beat honest baselines (cross-validation) and, above all, the official forecast on the same task (one-year backtest)? Its error is naturally higher than v1's (2.88 % vs 2.44 % CV MAPE) because it forecasts further ahead with less information — comparing those two numbers would be comparing a 100 m and a 200 m time. Against the official forecast on the same hours it had 24.6 % lower MAE in a one-year retrospective backtest using measured weather, so it was promoted; rollback was `python -m src.models.registry --promote 1`. Its successor, the current champion, is the same D+1 model refit on its full training window (§7): 25.2 % lower MAE in a one-year retrospective backtest using measured weather (§7). Both figures are kept here as history: measured weather is information no real forecast has. Replayed with the weather forecast available at each issue, the current champion's training code gives 22.0 % lower MAE (§11).
+**How it was decided.** Changing the task is a product decision, not something the automatic retraining should do, so the model was first trained in an *evaluate-only* run (`bootstrap` with `horizon=d_plus_1`, `promote` off) and judged on evidence: does it beat honest baselines (cross-validation) and, above all, the official forecast on the same task (one-year backtest)? Its error is naturally higher than v1's (2.88 % vs 2.44 % CV MAPE) because it forecasts further ahead with less information — comparing those two numbers would be comparing a 100 m and a 200 m time. Against the official forecast on the same hours it had 24.6 % lower MAE in a one-year retrospective backtest using measured weather, so it was promoted; rollback was `python -m src.models.registry --promote 1`. Its successor, v3, is the same D+1 model refit on its full training window (§7): 25.2 % lower MAE in a one-year retrospective backtest using measured weather (§7). Both figures are kept here as history: measured weather is information no real forecast has. Replayed with the weather forecast available at each issue, v3's training code gives 22.0 % lower MAE (§11).
 
 **Consequences.** The retraining error trigger is now per horizon — about 1.4× the cross-validated MAPE: 3.5 % for the rolling model, 4.0 % for D+1 — so the harder task does not cause pointless retrains or alerts (the Datadog monitor followed the same limit until §10).
 
@@ -230,20 +231,29 @@ The migration was rehearsed on a Neon branch before it ran on `main`, including 
   - **Too few blocks.** Below 10 blocks the code gives no verdict.
 - **Outages.** The measured-weather row is printed before the archived forecasts are fetched. If Open-Meteo is down, the step fails, but that row is already in the log.
 
-**Result** (full table: [results.md](results.md)).
+**Result of run #7** (7 November 2026). One model with v3's 19 inputs, trained on data up to 6 November 2025. Target days 8 November 2025 to 6 November 2026, 8,735 hours. The headline today is a newer run with the inputs of §16: [results.md](results.md#3-one-year-backtest).
+
+| Weather the model was given | MAE (MW) | MAPE (%) | MAE lower than official | 95 % interval | Days won, of 364 |
+|---|---:|---:|---:|---:|---:|
+| The forecast available that morning (headline) | 1,590 | 2.99 | 22.0 % | 15.9 to 27.8 % | 242 |
+| The two-day-old forecast for every hour (check) | 1,592 | 3.00 | 21.9 % | 15.9 to 27.7 % | 238 |
+| Measured weather (not possible live) | 1,540 | 2.92 | 24.5 % | 18.4 to 30.2 % | 254 |
+| Official forecast | 2,039 | 3.84 | | | |
+
 - With the weather forecast available at the issue, the model had 22.0 % lower MAE than the official forecast, 95 % CI [+15.9, +27.8] % (448 MW lower, [+308, +600] MW). With measured weather on the same hours it had 24.5 % lower MAE, [+18.4, +30.2] %.
 - Measured weather was worth 2.5 points (50 MW).
 - The two issue-time variants differ by 0.1 points (1,590 vs 1,592 MW), so the result does not depend on the publication-delay assumption.
+- The worst day was Corpus Christi (4 June 2026): 10 % error against 2 % for the official forecast.
 
 **What changed in the claim.**
 
-| | Before | Now |
+| | Before | Run #7 |
 |---|---|---|
 | Headline | 25.2 % lower MAE, with measured weather, no interval | 22.0 % lower MAE with the weather forecast available at the issue, 95 % CI [+15.9, +27.8] % |
 | What the number is | optimistic: "the live gap is expected to be smaller" | one replayed year with issue-time weather. The replayed forecasts are about a day older than live's, and measured weather (24.5 %) shows the most that better weather could add. Live also differs by retraining and by its load inputs (limit 4), so 22.0 % is not a lower bound for the live result |
 | Days won | 255 of 366 UTC days | 242 of 364 Berlin target days (the unit of an issue) |
 
-Four limits remain:
+Four limits remain (the numbers are run #7's):
 1. **The replayed weather is staler than the live job's.** The live job reads the run of 00 or 03 UTC on the issue day. Previous Runs keeps each hour only at leads just over 24 h and 48 h, so that run cannot be replayed, and the replay reads runs about a day older.
    - Open-Meteo's Single Runs API serves exact runs, but its archive starts on 2 April 2026.
    - Once it covers a full year, it can replay the exact run the live job read and measure what this staleness costs. That is not built yet.
@@ -251,11 +261,11 @@ Four limits remain:
 3. **One window, one model trained a year before the window ends.**
    - The weather bracket holds for the year, not month by month: in August and October 2026 issue-time weather scored better than measured weather, which is noise around a small gap.
    - In its oldest week, 1–6 Nov 2026, during the cold snap of §10, the model with issue-time weather loses: 2,704 MW against 2,578 MW.
-4. **The load inputs are corrected values.** SMARD publishes a first value for each hour and replaces the whole month with corrected values about ten weeks after it ends. The history was loaded on 17 September 2026, so up to June 2026 it holds corrected values, both as model inputs and as the load to predict. A live forecast only has the first values. The size of the effect: [results.md](results.md), section 3. A new run uses the early values from July 2026 on (§15); for the months before, only the corrected ones exist.
+4. **The load inputs are corrected values.** SMARD publishes a first value for each hour and replaces the whole month with corrected values about ten weeks after it ends. The history was loaded on 17 September 2026, so up to June 2026 (65 % of run #7's hours) it holds corrected values, both as model inputs and as the load to predict. A live forecast only has the first values. The size of the effect: [results.md](results.md), section 3. A new run uses the early values from July 2026 on (§15); for the months before, only the corrected ones exist.
 
 **The record.**
 - **Run:** `bootstrap` run #7, evaluate-only (`skip_backfill`, horizon `d_plus_1`, `promote` off), from branch `fair-backtest` at commit `0f16526`, on 7 Nov 2026. The latest actual was 6 Nov 2026 21:00 UTC. https://github.com/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/runs/42314970853
-- **Where the numbers live:** in this section and in [results.md](results.md), because Actions logs expire.
+- **Where the numbers live:** in this section, because Actions logs expire. The newer runs are in §16 and in [results.md](results.md).
 - **To re-run it:** [operations.md](operations.md) (*Run the fair backtest*).
 
 ## 12. The promotion policy: a CV gate, a cooldown, and a check on the live record
@@ -338,7 +348,7 @@ The margin stays at 5 %. A false rollback is cheap: it keeps a champion that alr
 - On this week, v3 replayed is 11.3 % worse than v2 replayed, beyond the margin replay's worst week (+4.9 %). Had v3 been promoted automatically, the check would have rolled it back.
 - But v2 → v3 is not what the margin replay models: the same recipe trained on 28 more days. v3 is v2's recipe with the refit of §7, and their training windows end 19 hours apart (CV MAPE 2.84 % for v3, 2.87 % for v2). So this week neither confirms nor refutes how the 5 % was sized.
 - It is also one week: one block, with no interval (above).
-- v3 was promoted by hand, so in production the check does not apply to it and nothing changes. Before anything is decided about v3, a longer read-only comparison over 21 days is planned: `python -m src.monitoring.promotion --version 3 --previous 2 --since "2026-11-05 05:41" --days 21`. It needs issues with stored weather, so it can run once 21 complete target days have accumulated since 5 Nov, in late November.
+- v3 was promoted by hand, so in production the check does not apply to it and nothing changes. A longer read-only comparison of the two over 21 days was planned for late November. It was not made, and v4 serves now (§16). So how the two compare over more than one week is not known.
 
 **What is not covered.**
 - Between a promotion and its verdict, about 9 days, a clearly broken champion is not rolled back automatically. The error trigger and its Datadog monitor tell a human, and the manual rollback is one command ([operations.md](operations.md)).
@@ -512,7 +522,7 @@ It was then rehearsed on a Neon branch of production the same day, started from 
 
 ## 16. Bridge days, the days around a holiday, and Christmas
 
-**The problem.** The live model (v3) knows the nationwide holidays, but nothing about the days next to them. It has no input that tells the Friday after Ascension Day from any other Friday. In the three years to 7 November 2026, its recipe forecast too much load on every one of the 7 bridge days, by 4,257 MW on average. Its average error (MAE) was 4,355 MW on these days and 1,886 MW from 22 December to 6 January, against 1,412 MW on ordinary days.
+**The problem.** v3, the live model until 1 January 2027, knows the nationwide holidays, but nothing about the days next to them. It has no input that tells the Friday after Ascension Day from any other Friday. In the three years to 7 November 2026, its recipe forecast too much load on every one of the 7 bridge days, by 4,257 MW on average. Its average error (MAE) was 4,355 MW on these days and 1,886 MW from 22 December to 6 January, against 1,412 MW on ordinary days.
 
 **The four inputs** (`make_holiday_flags` in `src/features/build_features.py`). Each one is 0 or 1 for a whole day in Berlin time. "Holiday" means the nine nationwide ones.
 
@@ -561,8 +571,41 @@ It was then rehearsed on a Neon branch of production the same day, started from 
 | The check after 7 live days, for a model with 23 inputs as if promoted on 18 December | `CONFIRMED`: 168 of 168 hours replayed for both models, +0.7 % |
 | The same check with a margin of −100 %, to force a rollback | `ROLLED_BACK`: the stand-in serves again |
 
+**Runs A and B: the fair number for the inputs** (29 December 2026, before the merge). Two evaluate-only `bootstrap` runs in the cloud, on production's data: A from `main` with 19 inputs ([#8](https://github.com/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/runs/52572859704)), B from the branch with 23 ([#9](https://github.com/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/runs/52578266583)). Both trained the backtest model on the same 42,171 hours and had the same simple rules and the same official forecast (2,096 MW). Target days 30 December 2025 to 29 December 2026, 8,740 hours, early load values. The rule was fixed before the runs: no merge unless B is better than A in the cross-validation and in the backtest's headline row.
+
+| | A: 19 inputs | B: 23 inputs |
+|---|---:|---:|
+| Cross-validation, MAE / MAPE | 1,526 MW / 2.88 % | 1,470 MW / 2.77 % (3.7 % lower) |
+| Backtest with the weather forecast of each morning, MAE / MAPE | 1,581 MW / 2.97 % | 1,521 MW / 2.85 % (3.8 % lower) |
+| Lower than the official forecast by (95 % interval) | 24.6 % (17.8 to 30.9 %) | 27.4 % (20.7 to 33.7 %) |
+| Days won, of 365 | 247 | 251 |
+| Backtest with measured weather, MAE | 1,542 MW | 1,475 MW |
+| MLflow run | `c745a13af0154a00bb5e8059d657965b` | `38aa9900b5df4980a8e8b0ecc0dad256` |
+
+B was better in 9 of the 12 months of the cross-validation. Its full backtest table is in [results.md](results.md#3-one-year-backtest).
+
+**Run C: the retraining loop, without changing anything** (29 December 2026, [`monitor-retrain` #267](https://github.com/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/runs/52587906012), forced, as a dry run, from the branch). The new code accepted v3, and the log named the four inputs v3 does not have. The challenger had 7.6 % lower MAE than v3 on 15 to 29 December (1,601 against 1,733 MW, 336 hours) and passed the cross-validation gate (1,470 MW). The change was merged the same day. No forced run followed: the regular daily pass had to decide.
+
+**The promotion of v4** (1 January 2027, [`monitor-retrain` #278](https://github.com/laabidi-ahmed-ai/germany-electricity-load-forecasting-mlops/actions/runs/53095999532), 05:43 to 05:48 UTC). It was the regular daily pass, on the day the cooldown ended. Nobody started it.
+
+| | |
+|---|---|
+| Why it trained | The drift trigger: 5 of the 7 monitored inputs had moved. v3's live error was under its limits |
+| Gate 1: the last 14 days, 17 to 31 December 2026, 336 hours | Challenger 1,491 MW / 2.96 %, v3 1,624 MW / 3.20 %: 8.2 % lower, at least 3 % needed |
+| Gate 2: cross-validation, 5 January to 31 December 2026 | 1,479 MW / 2.79 %, 50.6 % lower than "same hour last week" (2,993 MW), 12 of 12 folds won |
+| v4 | Trained on 50,979 hours up to 31 December 2026 02:00 UTC, 1,227 trees, live since 05:48 UTC |
+| MLflow runs | Training `923d8f6bd6a445ef9df6742f26e894b6`, decision `7e100eebca4d43da8f8ad6a878f52217` |
+| The way back | `python -m src.models.registry --promote 3` |
+
+**The 8.2 % is not the gain of the inputs alone.**
+- The challenger had also learned from about six more weeks than v3.
+- The 14 days contain Christmas, one of the periods the inputs were made for.
+- On 25 December, a challenger without the inputs was only 2.1 % better than v3 and was rejected. That was on another 14 days, so the two numbers cannot be subtracted.
+- The fair number is A against B: the same data and the same days, only the inputs differ.
+
 **What is not proven yet.**
-- **No live forecast has used the inputs.** On 29 December 2026 the live model is still v3. The new model first has to win in the retraining loop by at least 3 % on the last 14 days, then to pass the check after 7 live days (§12). The first step is not certain: from 14 to 28 December, with the same training data for both, the inputs gained 3.4 to 8.0 %, depending on the random seed.
+- **v4 has not made a live forecast yet.** State of 2 January 2027, 10:50 UTC: SMARD has published no load after 31 December 02:00 UTC. A forecast for 3 January needs the load up to 1 January 22:00 UTC. All seven `forecast` runs of 1 and 2 January failed (#200 to #206). v4 is not the cause: the first of them started before the promotion.
+- **The check after 7 live days is open,** with 0 of 7 days. It replays v3 and v4 on the same inputs. If v4's MAE is more than 5 % higher, v3 comes back (§12).
 - **On ordinary days the gain is small.** From 3 November to 21 December 2026, seven weeks without a holiday, there was none: the MAE was 1,589 MW with and without the inputs.
-- **The three years are not an independent test.** The inputs were chosen after looking at them. Only the days from 22 December 2026 on came later. Up to 28 December 02:00 UTC, the inputs lowered the MAE from 2,108 to 1,820 MW (official forecast: 1,828 MW). That is less than one week.
-- **Measured weather.** A live forecast only has a weather forecast. The backtest with the weather of each morning (§11) has not been run with the new inputs yet.
+- **The test years are not an independent test.** The inputs were chosen after looking at the three years to 7 November 2026, and most of the year of runs A and B lies in them. Only the days from 22 December 2026 on came later. Up to 28 December 02:00 UTC, the inputs lowered the MAE from 2,108 to 1,820 MW (official forecast: 1,828 MW). That is less than one week.
+- **Forecast weather was tested on one year only.** Runs A and B used the weather forecast of each morning. The tables over three years used measured weather, which a live forecast does not have.

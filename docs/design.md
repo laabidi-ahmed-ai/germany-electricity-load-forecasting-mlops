@@ -121,7 +121,7 @@ Every arrow is a scheduled job or an API call, and every part runs on a free tie
 - the days around a nationwide holiday, also in Berlin time: bridge day (a Friday after a holiday or a Monday before one), day before a holiday, day after a holiday, and 22 December to 6 January (4) ([engineering log §16](engineering-log.md#16-bridge-days-the-days-around-a-holiday-and-christmas));
 - average weather of the five cities (5): measured in training, forecast in use.
 
-v3 and older models were trained without the four features for the days around a holiday, so v3 has 19. Every model keeps the features it was trained with and picks them by name. It is refused only if one of them is missing, or is a load value too recent for its horizon.
+v4, live since 1 January 2027, is the first model with all 23. v3 and older models were trained without the four features for the days around a holiday, so v3 has 19. Every model keeps the features it was trained with and picks them by name. It is refused only if one of them is missing, or is a load value too recent for its horizon.
 
 **Simple rules first.** "Same hour 2 days ago" and "same hour last week" set the bar. "Same hour yesterday" is not used: for tomorrow's forecast it would be a leak.
 

@@ -367,6 +367,9 @@ things on real data that the offline tests cannot: that both versions can be rep
 production's scored hours (and how far SMARD's revisions have moved the replay from the
 stored forecasts), and that a real rollback moves the alias and the pointer and can be undone.
 
+The steps name the versions of November 2026, when v3 was the champion. Since 1 January 2027 it is
+v4, so adapt the versions and dates before you run them again.
+
 **The MLflow alias stays out of production.** Production keeps MLflow's tables in the same
 Postgres database as the data (`docs/cloud-setup.md`), so a Neon branch has its own copy of
 the model registry, alias included. The rehearsal sets `MLFLOW_TRACKING_URI` to the branch,
