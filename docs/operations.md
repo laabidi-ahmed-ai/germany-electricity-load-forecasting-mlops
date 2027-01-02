@@ -14,7 +14,8 @@ history, are in the [engineering log](engineering-log.md); the one-time cloud se
 GitHub's own cron ran these jobs 4–8 hours late every day (engineering log §1), so it is only a
 backup. Extra runs are harmless: `forecast` and `monitor-retrain` pass `--once-per-day`
 on automatic runs and exit without doing anything once today's forecast / monitoring
-pass exists, and `ingest` is incremental.
+pass exists, and `ingest` is incremental. The one exception is a forecast made with estimated
+load: a later run before the deadline replaces it once the real load is there (below).
 
 For this check a day starts at 05:00 UTC, not at midnight. A backup can start almost a day
 late, and one that comes after midnight must not take the place of the new day's 05:40 run
@@ -34,11 +35,54 @@ Time left when each run starts (each forecast reports its own as
 | 07:40 | 3 h 20 min | 2 h 20 min |
 | 09:40 | 1 h 20 min | 20 min |
 
-**If the 05:40 run fails,** the 07:40 and 09:40 runs try again by themselves. A usual cause is
-late data: the forecast needs all of yesterday's load, and SMARD sometimes publishes it hours
-late (engineering log §2, 3 Dec). If all three fail, start one by hand when the cause is gone,
-before the deadline: Actions → *forecast* → *Run workflow*. An outage that lasts past the
-deadline loses the day.
+**If the 05:40 run fails,** the 07:40 and 09:40 runs try again by themselves. If all three fail,
+start one by hand when the cause is gone, before the deadline: Actions → *forecast* → *Run
+workflow*. Late load alone no longer makes a run fail, unless the newest load is
+more than about five days old (next).
+
+**If SMARD's load is late,** the 05:40 run still makes a forecast. The model first estimates the
+missing load hours itself, then forecasts tomorrow as usual (engineering log §17).
+- **What you see.** The job is green. Its log has the warning `SMARD's load is late or has a gap
+  (newest real load hour: …): the model estimates N missing hour(s)`. The dashboard says it under
+  the chart, and Datadog has N in `forecast.estimated_hours`. The stored rows have the horizon
+  `d_plus_1_estimated`. The Datadog monitor "Actual load data is stale" reports the outage itself.
+- **What it means.** It is a real forecast, with the same deadline, and it counts in the score. It
+  is less accurate: in a test on past mornings, the error was 7 % higher with load one day late and
+  12 to 13 % higher after five days.
+- **What happens next.** The 07:40 and 09:40 runs replace it with a normal forecast if the load
+  has come. If it has not, or after the deadline, they do nothing. There is nothing to do by hand.
+  With **force** ticked, a run always makes a new forecast, estimated or not.
+- **The limit.** The load one week before every hour of tomorrow must be real. The newest load can
+  be about five days older than usual. After that the job is red with `beyond the 168h limit of
+  d_plus_1`, and there is no forecast until SMARD publishes again. A hole of more than 3 hours
+  in the load one week before tomorrow stops it too (`one week before the target hours`).
+
+To see which forecasts used estimated load (SQL editor):
+
+```sql
+SELECT issued_at, model_version, min(timestamp_utc) AS first_hour, count(*) AS hours
+FROM load_forecast_model WHERE horizon = 'd_plus_1_estimated'
+GROUP BY issued_at, model_version ORDER BY issued_at;
+```
+
+**To undo this change, first the database, then the code.** Old code does not know the name
+`d_plus_1_estimated`. With such a row in the database, the dashboard shows an error, and
+`monitor-retrain` stops with `stored forecasts have unknown horizons` once the load of those hours
+is there.
+1. Save the result of the query above: step 2 removes the information which forecasts used
+   estimated load.
+2. Run on `production` (SQL editor):
+
+   ```sql
+   UPDATE load_forecast_model SET horizon = 'd_plus_1' WHERE horizon = 'd_plus_1_estimated';
+   ```
+
+3. Revert the merge and push. Do steps 2 and 3 right after each other, not between 05:00 and
+   10:00 UTC, when `forecast` normally runs.
+4. Run the query again. If a run stored a new forecast in between, repeat step 2.
+5. Reboot the Streamlit app and check that the page loads.
+
+No forecast is lost and no score changes. From then on, late load stops the forecast again.
 
 ## Setting up the external scheduler (once)
 
@@ -216,6 +260,8 @@ Any service that can send a scheduled HTTP POST works; these steps use
   `champion_db_version` is what the database points at, and both are re-read at most every
   60 s (`checked_at`). The reasons are fixed labels:
   - `latest actual older than 6 h`: ingest stopped, or SMARD is late. Check the ingest runs.
+    `/forecast` still answers while the model can estimate the missing load; its `horizon` is then
+    `d_plus_1_estimated`.
   - `latest forecast older than 25 h`: today's forecast is missing. This is the same
     threshold as the Datadog monitor "No forecast today".
   - `champion reload in progress`: normal for a few seconds after a promotion.
