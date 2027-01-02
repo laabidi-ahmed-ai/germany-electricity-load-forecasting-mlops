@@ -6,8 +6,10 @@ rows are added, never overwrite an earlier issue, and are scored only if issued 
 horizon's deadline (for D+1, 12:00 Berlin the day before; a later run is logged as late).
 ``--once-per-day`` makes a run a no-op when today's forecast was already issued, so the
 scheduled retries and a late backup are harmless; a day starts at 05:00 UTC
-(``db.DAY_START_UTC``). The monitoring jobs compare this table against the actuals and the
-official day-ahead forecast.
+(``db.DAY_START_UTC``). One case is not a no-op: if today's only forecast was made with
+estimated load (``src.serving.forecast``), a run before its deadline issues a normal one as
+soon as the missing load is there. The monitoring jobs compare this table against the actuals
+and the official day-ahead forecast.
 
 CLI (``make forecast``)::
 
@@ -29,11 +31,13 @@ import pandas as pd
 from config.log import configure_logging
 from src.data import db
 from src.data.weather_client import WeatherClient
+from src.features.horizons import D_PLUS_1, D_PLUS_1_ESTIMATED
 from src.models.registry import load_champion
 from src.observability import JobMetrics, job_metrics
 from src.serving.forecast import (
     DAY_AHEAD_HOURS,
     ForecastResult,
+    NoDataError,
     make_day_ahead_forecast,
     store_forecast,
 )
@@ -54,20 +58,44 @@ def run(
     once_per_day: bool = False,
     database_url: str | None = None,
 ) -> ForecastResult | None:
-    """Forecast and store; ``None`` when ``once_per_day`` finds today's forecast already issued."""
+    """Forecast and store; ``None`` when ``once_per_day`` finds today's forecast already issued
+    and, if that one used estimated load, cannot replace it with a normal one in time."""
     if as_of is not None and not dry_run:
         raise ValueError(AS_OF_NEEDS_DRY_RUN)
     engine = db.get_engine(database_url)
     db.init_db(engine)
+    replaces_estimate = False
     if once_per_day:
-        issued = db.latest_issued_at(engine)
-        if db.happened_today(issued):
-            log.info("today's forecast was already issued at %s - skipping", issued)
+        issued = db.latest_issue_times(engine)
+        today = {h: when for h, when in issued.items() if db.happened_today(when)}
+        if set(today) - {D_PLUS_1_ESTIMATED}:
+            log.info("today's forecast was already issued at %s - skipping", max(today.values()))
             return None
+        if today:
+            target = db.read_latest_model_forecast(engine)["timestamp_utc"]
+            deadline = D_PLUS_1.issue_deadline(target).min()
+            if pd.Timestamp.now(tz="UTC") > deadline:
+                log.info("today's forecast used estimated load; its deadline has passed - skipping")
+                return None
+            replaces_estimate = True
     model = load_champion(engine)
-    result = make_day_ahead_forecast(
-        engine, model, weather_client=WeatherClient(), hours=hours, as_of=as_of
-    )
+    try:
+        result = make_day_ahead_forecast(
+            engine,
+            model,
+            weather_client=WeatherClient(),
+            hours=hours,
+            as_of=as_of,
+            estimate=not replaces_estimate,
+        )
+    except NoDataError as err:
+        if not replaces_estimate:
+            raise
+        log.info("today's forecast used estimated load and stays, load still missing: %s", err)
+        return None
+    if replaces_estimate and result.deadline_margin_hours < 0:
+        log.info("today's forecast used estimated load and stays: the new one came too late")
+        return None
     if result.deadline_margin_hours < 0:
         log.warning(
             "issued %.1f h after its deadline: the forecast is kept but its late hours are "
@@ -99,7 +127,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     p.add_argument("--dry-run", action="store_true", help="compute but do not write")
     p.add_argument(
-        "--once-per-day", action="store_true", help="skip if a forecast was already issued today"
+        "--once-per-day",
+        action="store_true",
+        help="skip if today's forecast was already issued (one made with estimated load is "
+        "replaced once the load is there)",
     )
     p.add_argument("--database-url", default=None)
     args = p.parse_args(argv)
@@ -121,7 +152,8 @@ def main(argv: list[str] | None = None) -> int:
     print(
         f"{result.model_name} v{result.model_version} | issued {result.issued_at:%Y-%m-%d %H:%M}Z | "
         f"last actual {result.last_actual} | target {result.target_start} -> {result.target_end} | "
-        f"deadline margin {result.deadline_margin_hours:+.1f} h"
+        f"deadline margin {result.deadline_margin_hours:+.1f} h | "
+        f"load hours estimated {result.estimated_hours}"
     )
     print(result.forecast.to_string(index=False))
     return 0
@@ -142,6 +174,7 @@ def report_metrics(metrics: JobMetrics, result: ForecastResult | None, *, dry_ru
     metrics.gauge(
         "forecast.deadline_margin_hours", result.deadline_margin_hours, model_version=version
     )
+    metrics.gauge("forecast.estimated_hours", result.estimated_hours, model_version=version)
 
 
 if __name__ == "__main__":

@@ -233,8 +233,9 @@ class LoadForecastModel(Base):
 
     Keyed by ``(timestamp_utc, model_version, issued_at)``: a re-issue for the same hours
     adds rows instead of overwriting, so every forecast can be scored as it was issued.
-    ``horizon`` is the model's (``src.features.horizons``) and sets each issue's deadline;
-    scoring takes the latest issue made by it (``src.monitoring.metrics``).
+    ``horizon`` is the model's, or ``d_plus_1_estimated`` if the model had to estimate late load
+    (``src.features.horizons``). It sets each issue's deadline; scoring takes the latest issue
+    made by it (``src.monitoring.metrics``).
     """
 
     __tablename__ = "load_forecast_model"
@@ -649,6 +650,14 @@ def earliest_timestamp(engine: Engine, model: type[Base], **filters: Any) -> pd.
 def latest_issued_at(engine: Engine) -> pd.Timestamp | None:
     """When the most recent model forecast was issued (any version), UTC, or None."""
     return _timestamp_bound(engine, LoadForecastModel.issued_at, func.max, {})
+
+
+def latest_issue_times(engine: Engine) -> dict[str, pd.Timestamp]:
+    """When the latest model forecast of each stored horizon name was issued (any version), UTC."""
+    fc = LoadForecastModel
+    stmt = select(fc.horizon, func.max(fc.issued_at)).group_by(fc.horizon)
+    with engine.connect() as conn:
+        return {horizon: to_utc(issued) for horizon, issued in conn.execute(stmt)}
 
 
 def latest_event_at(engine: Engine) -> pd.Timestamp | None:

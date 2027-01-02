@@ -19,8 +19,10 @@ hour of day D+1 in local (Berlin) time - the same target as the official day-ahe
 forecast and the noon auction. Issued around 05:40 UTC with actuals up to ~04:00 UTC,
 the last target hour is ~43 h after the latest actual (44 h on the 25-hour autumn day),
 so the information cutoff is 48 h: ``load_lag_48 / 168`` stay, ``load_lag_24`` goes, and
-the 4-5 h of slack absorb a late SMARD publication. The target hours come from the
-calendar (``Horizon.calendar_day``), not from the latest actual.
+the 4-5 h of slack absorb a late SMARD publication. If the load is later than that, the model
+estimates the missing hours first (``src.serving.forecast``), and the forecast is stored under
+the name ``D_PLUS_1_ESTIMATED``. The target hours come from the calendar
+(``Horizon.calendar_day``), not from the latest actual.
 
 Nowcast (a possible future model): information cutoff of 1 hour, the full feature
 set is valid.
@@ -99,6 +101,12 @@ D_PLUS_1 = Horizon("d_plus_1", min_lag_hours=48, calendar_day=True)
 NOWCAST = Horizon("nowcast", min_lag_hours=1)
 
 HORIZONS: dict[str, Horizon] = {h.name: h for h in (DAY_AHEAD, D_PLUS_1, NOWCAST)}
+
+# The name of a stored D+1 forecast for which the model had to estimate late load. Not in
+# HORIZONS: no model is trained or registered for it.
+D_PLUS_1_ESTIMATED = "d_plus_1_estimated"
+# Every horizon name a stored forecast can have -> the horizon that sets its deadline.
+ISSUE_HORIZONS: dict[str, Horizon] = {**HORIZONS, D_PLUS_1_ESTIMATED: D_PLUS_1}
 
 
 def most_recent_load_lag(column: str) -> int | None:

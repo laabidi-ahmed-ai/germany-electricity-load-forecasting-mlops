@@ -22,7 +22,7 @@ from sqlalchemy.engine import Engine
 
 from src.data import db
 from src.data.db import SOURCE_SMARD
-from src.features.horizons import HORIZONS
+from src.features.horizons import ISSUE_HORIZONS
 from src.models.registry import REGISTERED_MODEL_NAME as MODEL_NAME
 from src.monitoring import metrics
 from src.monitoring.metrics import MIN_WINDOW_HOURS, WINDOWS_DAYS, compute_metrics
@@ -158,7 +158,7 @@ def deadline_status(window: pd.DataFrame) -> dict[str, Any]:
     every hour shares one deadline; for a rolling horizon each hour is its own deadline.
     """
     on_time = _on_time(window)
-    deadline = HORIZONS[window["horizon"].iloc[0]].issue_deadline(window["timestamp_utc"])
+    deadline = ISSUE_HORIZONS[window["horizon"].iloc[0]].issue_deadline(window["timestamp_utc"])
     return {
         "deadline": deadline.min(),
         "n_hours": len(window),
@@ -174,7 +174,7 @@ def scored_hours(window: pd.DataFrame) -> pd.DataFrame:
 
 
 def _on_time(window: pd.DataFrame) -> pd.Series:
-    deadline = HORIZONS[window["horizon"].iloc[0]].issue_deadline(window["timestamp_utc"])
+    deadline = ISSUE_HORIZONS[window["horizon"].iloc[0]].issue_deadline(window["timestamp_utc"])
     return window["issued_at"] <= deadline
 
 

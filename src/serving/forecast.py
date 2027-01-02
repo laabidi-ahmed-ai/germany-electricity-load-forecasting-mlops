@@ -12,10 +12,7 @@ The target window depends on the champion's horizon (``target_window``):
 * ``day_ahead``: ``(L, L + 24h]`` for the latest stored actual load L - with the 24-hour
   information cutoff those are exactly the hours whose lags are fully observed;
 * ``d_plus_1``: every hour of the next local (Berlin) calendar day - 23, 24 or 25 hours -
-  the same target as the official forecast. It is refused if the latest actual is too
-  old for the 48-hour cutoff to cover the whole day.
-
-Predictions are never fed back in as lags to reach further.
+  the same target as the official forecast.
 
 Per request / batch run: read the last ``HISTORY_HOURS`` of load, bridge gaps of at
 most ``MAX_FILLED_GAP_HOURS`` missing hours by linear interpolation (a late SMARD
@@ -23,9 +20,20 @@ publication otherwise breaks a lag feature and stops the whole forecast), make s
 per-city weather covers the target hours - every expected city by name, every variable
 filled - (fetching and validating the Open-Meteo forecast if not; archive rows always
 win), append the target hours with NaN load, build the frame with
-``dropna=False``, select the day-ahead features and predict. Interpolated hours live
-only in the served frame - they are never written back to ``load_actual`` - and a
-longer gap that reaches a lag feature still raises ``NoDataError``.
+``dropna=False``, select the day-ahead features and predict.
+
+Late load. If the newest load is too old for the 48-hour cutoff, or has a longer gap, a
+``d_plus_1`` model first estimates the missing hours that the forecast needs, and its
+estimates then serve as load lags (``missing_load_hours``, ``estimate_load``). Only this case
+feeds predictions back in. Each estimate is made like a forecast: the training feature code,
+load at least 48 hours older than the hour, and the weather stored for it. It works as long as
+the load one week before every target hour is real, so at most until the last target hour is
+``MAX_LEAD_HOURS`` after the newest load. Beyond that, and for a rolling horizon, missing load
+raises ``NoDataError``. Such a forecast is stored under its own horizon name,
+``D_PLUS_1_ESTIMATED``, with the deadline of ``d_plus_1``.
+
+Interpolated and estimated hours live only in the served frame: they are never written back to
+``load_actual`` or its history.
 
 ``store_forecast`` keeps every issue: its rows, keyed by ``issued_at`` too, and the
 per-city weather of the target hours exactly as the forecast read it, in one transaction.
@@ -52,10 +60,17 @@ from src.data.weather_client import (
     WeatherClient,
     national_average,
 )
-from src.features.build_features import LOCAL_TZ, TARGET, WEATHER_COLUMNS, build_feature_frame
+from src.features.build_features import (
+    LAG_HOURS,
+    LOCAL_TZ,
+    TARGET,
+    WEATHER_COLUMNS,
+    build_feature_frame,
+)
 from src.features.horizons import (
+    D_PLUS_1_ESTIMATED,
     DAY_AHEAD,
-    HORIZONS,
+    ISSUE_HORIZONS,
     Horizon,
     most_recent_load_lag,
     select_features,
@@ -65,12 +80,16 @@ from src.models.registry import LoadedModel
 log = logging.getLogger(__name__)
 
 DAY_AHEAD_HOURS = 24
-HISTORY_HOURS = 24 * 10  # lag_168 for the last target hour needs L + 44 - 168 = L - 124h
-MAX_FILLED_GAP_HOURS = 3  # longer runs of missing hours are a data problem, not a delay
+# Three weeks. A normal forecast reads back to 149 h before the latest actual. An hour to estimate
+# needs the load a week before it, and if that hour is missing too, the load another week back.
+HISTORY_HOURS = 24 * 21
+MAX_FILLED_GAP_HOURS = 3  # a longer run of missing hours is estimated, or stops the forecast
+# A target hour is never forecast without the real load one week before it.
+MAX_LEAD_HOURS = 168
 
 
 class NoDataError(RuntimeError):
-    """Raised when the database lacks the actual load needed to build features."""
+    """Raised when the database lacks actual load that the forecast cannot do without."""
 
 
 class HoursError(ValueError):
@@ -85,7 +104,8 @@ class ForecastResult:
     target_end: pd.Timestamp
     model_name: str
     model_version: str
-    horizon: str
+    horizon: str  # as stored: the model's, or D_PLUS_1_ESTIMATED
+    estimated_hours: int  # missing load hours the model estimated first; 0 = a normal forecast
     features: list[str]
     frame: pd.DataFrame  # index timestamp_utc; columns: forecast_mw + the served features
     weather: pd.DataFrame  # the per-city weather_hourly rows of the target hours, as read
@@ -97,7 +117,7 @@ class ForecastResult:
     @property
     def deadline_margin_hours(self) -> float:
         """Hours from the issue to its earliest deadline; negative = too late to be scored."""
-        deadline = HORIZONS[self.horizon].issue_deadline(self.frame.index).min()
+        deadline = ISSUE_HORIZONS[self.horizon].issue_deadline(self.frame.index).min()
         return (deadline - self.issued_at) / pd.Timedelta(hours=1)
 
 
@@ -107,8 +127,8 @@ def fill_short_gaps(
 ) -> pd.DataFrame:
     """Interpolate runs of at most ``max_gap`` missing hours inside ``history`` (up to ``end``).
 
-    Longer runs stay missing so the lag check downstream rejects them; hours before the
-    first observation are never invented.
+    Longer runs stay missing: the model estimates them, or the lag check downstream rejects
+    them. Hours before the first observation are never invented.
     """
     load = history.set_index("timestamp_utc")[TARGET]
     hours = pd.date_range(load.index.min(), end, freq="h", tz="UTC", name="timestamp_utc")
@@ -164,7 +184,7 @@ def target_window(
 
     A rolling horizon takes the next ``hours``. A calendar-day horizon targets the whole local
     day after the issue date: it refuses any ``hours`` but the default, which it does not use,
-    and a latest actual so old that the last target hour falls beyond its cutoff.
+    and a latest actual more than ``MAX_LEAD_HOURS`` before the last target hour.
     """
     if not horizon.calendar_day:
         return forecast_window(last_actual, hours)
@@ -176,12 +196,75 @@ def target_window(
     issue_date = db.to_utc(issued).tz_convert(LOCAL_TZ).date()  # dates, not +24h: DST-safe
     target = calendar_day_window(pd.Timestamp(issue_date) + pd.Timedelta(days=1))
     lead = (target.max() - last_actual) / pd.Timedelta(hours=1)
-    if lead > horizon.min_lag_hours:
+    if lead > MAX_LEAD_HOURS:
         raise NoDataError(
             f"latest actual {last_actual} is {lead:.0f}h before the last target hour "
-            f"{target.max()} - beyond the {horizon.min_lag_hours}h cutoff of {horizon.name}"
+            f"{target.max()} - beyond the {MAX_LEAD_HOURS}h limit of {horizon.name}"
         )
     return target
+
+
+def missing_load_hours(
+    known: pd.DatetimeIndex, target: pd.DatetimeIndex, horizon: Horizon
+) -> pd.DatetimeIndex:
+    """The hours without load that the lags of ``target`` need, and that their own estimates need.
+
+    ``known`` is the hours with load. Empty for a normal forecast. Raises ``NoDataError`` if the
+    model could not fill them: the load ``MAX_LEAD_HOURS`` before a target hour is missing, or an
+    estimate would need load from before the first known hour.
+    """
+    week_before = target - pd.Timedelta(hours=MAX_LEAD_HOURS)
+    lost = week_before[~week_before.isin(known)]
+    if len(lost):
+        raise NoDataError(
+            f"no load for {len(lost)} hour(s) from {lost.min()}, one week before the target hours"
+        )
+    lags = [pd.Timedelta(hours=k) for k in LAG_HOURS if k >= horizon.min_lag_hours]
+    none = target[:0]
+    missing, hours = none, target
+    while len(hours):  # each pass is at least 48 hours further back than the one before
+        needed = none.append([hours - lag for lag in lags])
+        hours = needed[~needed.isin(known)].difference(missing)
+        if len(hours) and hours.min() < known.min():
+            raise NoDataError(f"no load at {hours.min()}, which is needed to estimate later hours")
+        missing = missing.union(hours)
+    return missing
+
+
+def estimate_load(
+    history: pd.DataFrame, missing: pd.DatetimeIndex, weather_avg: pd.DataFrame, model: LoadedModel
+) -> pd.DataFrame:
+    """``history`` plus the model's estimates of the ``missing`` hours (``missing_load_hours``).
+
+    First the hours whose load lags are all known, then those that need the first estimates, and
+    so on: every step reaches at most 48 hours further.
+    """
+    while len(missing):
+        unknown = pd.DataFrame({"timestamp_utc": missing, TARGET: np.nan})
+        frame = build_feature_frame(
+            pd.concat([history, unknown], ignore_index=True), weather_avg, dropna=False
+        )
+        # A selection of built rows keeps the dtypes of training; reindexing would not.
+        rows = frame.loc[missing]
+        ready = rows[rows[lag_columns(frame, model.horizon)].notna().all(axis=1)]
+        estimates = pd.DataFrame({"timestamp_utc": ready.index, TARGET: predict(model, ready)})
+        history = pd.concat([history, estimates], ignore_index=True)
+        missing = missing.difference(ready.index)
+    return history
+
+
+def lag_columns(frame: pd.DataFrame, horizon: Horizon) -> list[str]:
+    """The load lags ``horizon`` allows."""
+    allowed = select_features(frame.columns, horizon)
+    return [c for c in allowed if most_recent_load_lag(c) is not None]
+
+
+def predict(model: LoadedModel, rows: pd.DataFrame) -> np.ndarray:
+    model.check_features(list(rows.columns))  # every input is there, none is too recent
+    pred = model.predict(rows[model.features])
+    if not np.isfinite(pred).all():
+        raise RuntimeError("model produced non-finite predictions")
+    return pred
 
 
 def missing_weather(engine: Engine, target: pd.DatetimeIndex, cities: list[str]) -> int:
@@ -255,13 +338,16 @@ def build_serving_features(
     horizon: Horizon = DAY_AHEAD,
     hours: int = DAY_AHEAD_HOURS,
     as_of: pd.Timestamp | None = None,
-) -> tuple[pd.DataFrame, pd.Timestamp, pd.DataFrame]:
-    """Return ``(full feature frame for the target hours, last_actual, weather)``.
+    model: LoadedModel | None = None,
+) -> tuple[pd.DataFrame, pd.Timestamp, pd.DataFrame, int]:
+    """Return ``(full feature frame for the target hours, last_actual, weather, estimated hours)``.
 
     ``weather`` is the per-city ``weather_hourly`` rows of the target hours as they were
     read - the inputs of the weather features, which use hour t only. ``as_of`` pretends
     the forecast is issued at that time, with the latest known load at/before it (for
-    backtests); default is now and the real latest actual.
+    backtests); default is now and the real latest actual. For a calendar-day horizon ``model``
+    estimates the load hours that are missing; the last item says how many. Without a model
+    they raise ``NoDataError``.
     """
     last_actual = db.latest_timestamp(engine, db.LoadActual, source=SOURCE_SMARD)
     if last_actual is None:
@@ -276,10 +362,28 @@ def build_serving_features(
     if history.empty or history["timestamp_utc"].max() != last_actual:
         raise NoDataError(f"could not read actual load up to {last_actual}")
     history = fill_short_gaps(history, last_actual)
+    missing = target[:0]
+    if horizon.calendar_day:
+        missing = missing_load_hours(pd.DatetimeIndex(history["timestamp_utc"]), target, horizon)
+        if len(missing) and model is None:
+            raise NoDataError(
+                f"{len(missing)} load hour(s) are missing, {missing.min()} -> {missing.max()} "
+                f"(latest actual {last_actual})"
+            )
 
     ensure_weather(engine, target, weather_client)
     weather = db.read_table(engine, db.WeatherHourly, start=hist_start, end=target.max())
     weather_avg = national_average(weather)
+    if len(missing):
+        log.warning(
+            "SMARD's load is late or has a gap (newest real load hour: %s): the model estimates "
+            "%d missing hour(s), %s -> %s",
+            last_actual,
+            len(missing),
+            missing.min(),
+            missing.max(),
+        )
+        history = estimate_load(history, missing, weather_avg, model)
 
     # History + the target hours with an unknown target -> same code path as training.
     load = pd.concat(
@@ -289,20 +393,19 @@ def build_serving_features(
     served = frame.loc[target]
 
     # Every lag the horizon allows must be fully observed (no NaN lags); weather may be NaN.
-    lag_cols = [
-        c for c in select_features(served.columns, horizon) if most_recent_load_lag(c) is not None
-    ]
+    lag_cols = lag_columns(served, horizon)
     if served[lag_cols].isna().any().any():
         bad = served[lag_cols].isna().sum()
         raise NoDataError(
             f"gaps longer than {MAX_FILLED_GAP_HOURS}h in recent actual load break lag "
             f"features: {bad[bad > 0].to_dict()}"
         )
-    n_nan_weather = int(served[list(WEATHER_COLUMNS)].isna().sum().sum())
+    predicted = frame.loc[missing.append(target), list(WEATHER_COLUMNS)]
+    n_nan_weather = int(predicted.isna().sum().sum())
     if n_nan_weather:
         log.warning("%d NaN weather values in served features (model handles NaN)", n_nan_weather)
     used = weather[weather["timestamp_utc"].isin(target)].reset_index(drop=True)
-    return served, last_actual, used
+    return served, last_actual, used, len(missing)
 
 
 # --- Forecast ---
@@ -313,24 +416,28 @@ def make_day_ahead_forecast(
     weather_client: WeatherClient | None = None,
     hours: int = DAY_AHEAD_HOURS,
     as_of: pd.Timestamp | None = None,
+    estimate: bool = True,
 ) -> ForecastResult:
     """Forecast the champion's horizon; ``hours`` is a choice only for the rolling day-ahead one
-    (``target_window``)."""
-    served, last_actual, weather = build_serving_features(
-        engine, weather_client=weather_client, horizon=model.horizon, hours=hours, as_of=as_of
+    (``target_window``). With ``estimate=False`` late load raises ``NoDataError`` instead of being
+    estimated."""
+    served, last_actual, weather, estimated_hours = build_serving_features(
+        engine,
+        weather_client=weather_client,
+        horizon=model.horizon,
+        hours=hours,
+        as_of=as_of,
+        model=model if estimate else None,
     )
-    model.check_features(list(served.columns))  # every input is there, none is too recent
-    X = served[model.features]
-    pred = model.predict(X)
-    if not np.isfinite(pred).all():
-        raise RuntimeError("model produced non-finite predictions")
+    pred = predict(model, served)
+    horizon = D_PLUS_1_ESTIMATED if estimated_hours else model.horizon.name
 
-    frame = X.copy()
+    frame = served[model.features].copy()
     frame.insert(0, "forecast_mw", pred)
     issued_at = pd.Timestamp(datetime.now(UTC))
     log.info(
         "%s forecast %s -> %s by %s: mean %.0f MW",
-        model.horizon.name,
+        horizon,
         frame.index.min(),
         frame.index.max(),
         model.version_label,
@@ -343,7 +450,8 @@ def make_day_ahead_forecast(
         target_end=frame.index.max(),
         model_name=model.name,
         model_version=model.version,
-        horizon=model.horizon.name,
+        horizon=horizon,
+        estimated_hours=estimated_hours,
         features=model.features,
         frame=frame,
         weather=weather,

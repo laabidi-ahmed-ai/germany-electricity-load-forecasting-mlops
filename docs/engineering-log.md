@@ -20,6 +20,7 @@ What broke, or turned out to be wrong, after the system went live, with the root
 | [14](#14-data-quality-weather-checks-a-daily-gap-scan-weather-fetch-errors-as-warnings) | Data quality | Weather checks, a daily gap scan, provider errors as warnings, single bad values left out |
 | [15](#15-every-load-value-kept) | Every load value kept | Migration `0004`: a value that SMARD replaces later is no longer lost. Its late corrections are read every night, and no past score changes |
 | [16](#16-bridge-days-the-days-around-a-holiday-and-christmas) | Bridge days and Christmas | Four new inputs: 4.0 % lower error over three test years, 65 % lower on bridge days. With them, the retraining loop promoted its first model, v4, on 1 January 2027. Its check on live days is still open |
+| [17](#17-a-forecast-also-when-smards-load-is-late) | Late load | The model estimates missing load itself. Tested on 360 past mornings with load up to 5 days late, it still beat the official forecast on average |
 
 The system went live on 17 September 2026. Some problems only show up when a system runs unattended for weeks, so the approach was: **observe first, measure, then fix** — as long as a problem could not corrupt data. The ingest jobs are incremental and idempotent (each re-reads an overlap window before the last stored hour — 48 h of load, 7 days of archived weather — and upserts), so a re-run does not duplicate rows and a late or failed run mostly delays data: gaps inside the overlap window are repaired on the next run, and older holes by a daily gap scan (§14). Training, `bootstrap` and retrain runs are not idempotent: each one creates a new model version. That made it safe to leave the system alone and collect real evidence before changing anything.
 
@@ -55,20 +56,20 @@ The system went live on 17 September 2026. Some problems only show up when a sys
 
 | Date (2026) | What happened | Root cause | Fix |
 |---|---|---|---|
-| 18 Sep | `forecast` failed with `NoDataError` (`load_lag_24` missing) | SMARD published one hour of load late, leaving a hole in recent history; the job correctly refused to forecast from incomplete data | Now **bridges gaps of up to 3 missing hours** by interpolation for serving only (never written back as actuals) and logs which hours it filled; longer gaps still stop the forecast, because they mean a data problem, not a delay |
+| 18 Sep | `forecast` failed with `NoDataError` (`load_lag_24` missing) | SMARD published one hour of load late, leaving a hole in recent history; the job correctly refused to forecast from incomplete data | Now **bridges gaps of up to 3 missing hours** by interpolation for serving only (never written back as actuals) and logs which hours it filled. Longer gaps stopped the forecast until January 2027; now the model estimates them (§17) |
 | 18 Sep – 14 Oct | Scheduled jobs 4–8 h late, ingest ~4–5×/day | GitHub's best-effort cron (§1) | External trigger + chained monitor + once-per-day guards |
 | 1 Oct | `ingest` #74 failed: "Could not parse SQLAlchemy URL" | The `DATABASE_URL` secret was pasted in TOML form (with quotes) and with the dashboard's read-only user | Secret replaced with the writer URL, no quotes; jobs and the public dashboard now use separate database roles (write vs read-only) |
 | 1 Oct | Dashboard error after a deploy: `module 'dashboard.queries' has no attribute 'WINDOWS_DAYS'` | Streamlit Cloud reloaded the new `app.py` but kept the previous version of an imported module in memory | Rebooting the app; after any deploy that changes `dashboard/`, reboot once and check it loads |
 | 5 Oct | `ingest` #95 failed on the Open-Meteo forecast request | Open-Meteo returned a body that was not JSON four times in ~7 s; the old retry waits (1.5 s, 2.3 s, 3.4 s) were too short to ride out the hiccup. The next run succeeded and backfilled, so no data was lost | Retries now wait 3 s, 9 s and 27 s, also retry HTTP 429 (rate limited), and the error names the HTTP status, content type and start of the body instead of only "Expecting value" |
 | 30 Oct (detected) | Drift check silently unavailable; CI #17 failed on `test_compute_drift_with_real_evidently` | Every job installs its dependencies fresh, and `pandas>=2.1` had no upper bound: pip picked up pandas 3, whose removed internals Evidently still imports. The monitor job is designed to survive a drift error (accuracy is still scored), so it stayed green; only CI's fresh install exposed it. A laptop with an older environment passed | `pandas>=2.1,<3` in every dependency file until Evidently supports pandas 3, and a `drift.unavailable` metric with its own Datadog alert, so a broken drift check can no longer look green. The next CI run then failed on Python 3.12 only: NumPy 2.5 (which needs Python 3.12+) deprecates something pandas 2.x still does, so `numpy<2.5` joined the cap - production runs Python 3.11 and could not install NumPy 2.5. The caps fixed these two packages; the lock file (§6) fixes the cause |
-| 2 Nov | `ingest` failed from 13:20 UTC for hours: Open-Meteo returned 503 "The service is overloaded" | A provider outage. In `forecast`, the same ingest runs as the first step, so a failure there would have skipped the forecast even though SMARD data was fresh and the target day's weather was already stored (each ingest stores 3 days of weather forecast) | `forecast` now runs the forecast step even when only that refresh failed, and the job still ends red. The forecast's own checks remain the safety net: it refuses a too-old latest actual or gaps over 3 h, and fetches missing target-day weather itself, failing if Open-Meteo cannot supply it |
+| 2 Nov | `ingest` failed from 13:20 UTC for hours: Open-Meteo returned 503 "The service is overloaded" | A provider outage. In `forecast`, the same ingest runs as the first step, so a failure there would have skipped the forecast even though SMARD data was fresh and the target day's weather was already stored (each ingest stores 3 days of weather forecast) | `forecast` now runs the forecast step even when only that refresh failed, and the job still ends red. The forecast's own checks remained the safety net: it refused a too-old latest actual or gaps over 3 h (until January 2027, §17), and it fetches missing target-day weather itself, failing if Open-Meteo cannot supply it |
 | 11–17 Nov | `ingest` red at times on the Open-Meteo forecast request, about 13 of 42 runs on 16–17 Nov. Forecasts stayed on time | `api.open-meteo.com` (157.90.83.168) was at times unreachable from GitHub runners: the TLS handshake never completed. urllib3 reports this as `Read timed out. (read timeout=10.0)`, where 10 s is the connect timeout, so it first looked like a provider stall. In the same runs, `archive-api` (5.9.98.12) answered, and from a home PC the request took 0.4 s. PR #10 (one request for all cities, a capped retry policy, the daily monitor pass surviving a failed refresh) did not remove it: retries in the same run cannot reach the host | PR #11: after two short tries, the forecast falls back to `previous-runs-api.open-meteo.com/v1/forecast`, on the server that kept answering. The two hosts returned identical values when compared on 17 Nov (our comparison, not a documented guarantee). Datadog's `weather.forecast_fallback` counts how often the fallback serves; `forecast`'s timeout went from 30 to 40 min so the worst case keeps half the job's time free |
 | 18 and 20 Nov | `ingest` #1087 red: archive-api answered HTTP 500; `forecast` #101's refresh red: HTTP 429 (rate limited). The forecasts were issued on time | Provider errors. Open-Meteo's free limits are "applied by IP addresses and application", fewer than 10,000 calls a day ([terms](https://open-meteo.com/en/terms), read 21 Nov 2026), and GitHub runners share IPs. Our own ~60 requests a day are a small part of that (the page does not say how a request for five locations is counted). The 7-day overlap refilled the archive on the next run, so the red runs were noise | A failed archive fetch is now a warning while the stored archive is at most 24 h old; above that, or if the data fails validation, the step still fails. Datadog gets the archive's age (`weather.archive_age_hours`), so a real outage is still seen (§14) |
 | 22 Nov | `ingest` #1209 red: the weather forecast fetch got HTTP 429 (rate limited) on both Open-Meteo hosts. The archive's 429 in the same run was already only a warning | Provider rate limits on the shared GitHub runner IPs (see 18 and 20 Nov). Every hourly run fetches the forecast again, so a single failed fetch is noise | The same rule now covers the forecast step: a failed forecast fetch is a warning while the stored forecast reaches the end of tomorrow (Berlin), the hour its validation requires, and red after that. Datadog gets `weather.forecast_cover_hours` (§14) |
-| 24–25 Nov | No forecast issued on time for 25 and 26 Nov: `forecast` #109 to #111 red | SMARD stopped publishing: every series ended at 23 Nov 09:00 UTC. A D+1 forecast needs the load 48 h before each of tomorrow's hours, so the job refused to run, as designed. #112 worked on 25 Nov at 15:58 UTC, after the noon deadline, so it is stored but not scored | None yet. A long outage needs a fallback model that uses only older load |
+| 24–25 Nov | No forecast issued on time for 25 and 26 Nov: `forecast` #109 to #111 red | SMARD stopped publishing: every series ended at 23 Nov 09:00 UTC. A D+1 forecast needs the load 48 h before each of tomorrow's hours, so the job refused to run, as designed. #112 worked on 25 Nov at 15:58 UTC, after the noon deadline, so it is stored but not scored | Since January 2027 the model estimates the missing load itself, so an outage of this length no longer costs the day (§17). No second model is needed |
 | 26 Nov – 15 Dec | 9 `ingest` runs red on 6 nights, all started between 00:20 and 01:20 UTC. Later the same night the runs were green again, and the morning forecasts were made | One bad value refused a whole batch. 3 of the 9 logs were read (#1301, #1772 and #1797), and all three say the same: `1 shortwave_radiation values outside [0, 1200]` in the weather forecast, so 1 value stopped 600 rows. The value itself is unknown: the log shows neither the value nor its city and hour | Up to 3 bad rows are now left out and the rest is stored, for load, official forecast and weather. The log names the hour, the city and the value of each one (§14) |
 | 2 and 16 Dec | The day's forecast was made at about 00:15 and 01:30 UTC, 4 to 5 hours too early, with an older weather forecast. Both forecasts were on time and are scored | GitHub started the previous day's backup cron 18 to 20 hours late, at 00:13 and 01:28 UTC (`forecast` #124 and #151). The once-per-day guard compared UTC dates, so it saw a new day without a forecast, and the backup made one. The normal 05:40 runs (#125 and #152) then found a forecast and did nothing | For the guard, a day now starts at 05:00 UTC, so a backup after midnight belongs to the day before and does nothing. `monitor-retrain` uses the same guard. Replayed on the 135 `forecast` runs from 16 Oct to 22 Dec, the new rule gives these two forecasts back to the 05:40 runs and changes nothing else |
-| 3 Dec | No forecast issued on time for 4 Dec: `forecast` #126 (05:30 UTC, a late backup) and #127 (05:40 UTC) red | SMARD's load was late. The newest hour was 2 Dec 15:00 UTC, but a forecast for 4 Dec needs the load up to 2 Dec 22:00 UTC. The hourly `ingest` still found nothing newer at 07:20 UTC (#1493). At 09:20 UTC (#1495) it had the load up to 3 Dec 01:00 UTC, without a gap. That was enough, 1 h 40 min before the deadline, but no run tried again | The external scheduler now starts `forecast` at 05:40, 07:40 and 09:40 UTC; the later runs do nothing if the forecast exists. On 3 Dec the 09:40 run would have had the load it needed. With the load of 07:20 UTC, the 07:40 run would have failed too |
+| 3 Dec | No forecast issued on time for 4 Dec: `forecast` #126 (05:30 UTC, a late backup) and #127 (05:40 UTC) red | SMARD's load was late. The newest hour was 2 Dec 15:00 UTC, but a forecast for 4 Dec needs the load up to 2 Dec 22:00 UTC. The hourly `ingest` still found nothing newer at 07:20 UTC (#1493). At 09:20 UTC (#1495) it had the load up to 3 Dec 01:00 UTC, without a gap. That was enough, 1 h 40 min before the deadline, but no run tried again | The external scheduler now starts `forecast` at 05:40, 07:40 and 09:40 UTC; the later runs do nothing if the forecast exists. On 3 Dec the 09:40 run would have had the load it needed. With the load of 07:20 UTC, the 07:40 run would have failed too. Since January 2027 the 05:40 run makes a forecast also with late load, and a later run replaces it when the load is there (§17) |
 
 ## 3. The retraining loop, exercised on live data
 
@@ -103,7 +104,7 @@ Setup and the exact monitor queries: [observability.md](observability.md). Witho
 
 **The problem.** The first champion forecast the 24 hours after the latest published actual. The official forecast covers *tomorrow's calendar day*. Close, but not the same task — every "the model beats the official forecast" claim needed a caveat.
 
-**What was built.** A second horizon, `d_plus_1`: every morning, all of tomorrow 00:00–24:00 Berlin time (23 or 25 hours on clock-change days). Tomorrow's hours are 19–43 h after the latest actual, so `load_lag_24` would be leakage and is dropped; the information cutoff is 48 h, leaving 4–5 h of slack for a late SMARD publication, and the forecast refuses to run if the latest actual is too old to cover the whole day. Serving, retraining, drift monitoring and the backtest all follow the **champion's** horizon. Building it surfaced two details worth knowing: "same hour yesterday" is itself a leaking *baseline* for D+1 (replaced by "same hour 2 days ago"), and computing "tomorrow" as "midnight + 24 h" picks the wrong day on the autumn clock change (fixed with calendar dates, and tested).
+**What was built.** A second horizon, `d_plus_1`: every morning, all of tomorrow 00:00–24:00 Berlin time (23 or 25 hours on clock-change days). Tomorrow's hours are 19–43 h after the latest actual, so `load_lag_24` would be leakage and is dropped; the information cutoff is 48 h, leaving 4–5 h of slack for a late SMARD publication, and the forecast refused to run if the latest actual was too old to cover the whole day (since January 2027 the model estimates the missing load, §17). Serving, retraining, drift monitoring and the backtest all follow the **champion's** horizon. Building it surfaced two details worth knowing: "same hour yesterday" is itself a leaking *baseline* for D+1 (replaced by "same hour 2 days ago"), and computing "tomorrow" as "midnight + 24 h" picks the wrong day on the autumn clock change (fixed with calendar dates, and tested).
 
 **How it was decided.** Changing the task is a product decision, not something the automatic retraining should do, so the model was first trained in an *evaluate-only* run (`bootstrap` with `horizon=d_plus_1`, `promote` off) and judged on evidence: does it beat honest baselines (cross-validation) and, above all, the official forecast on the same task (one-year backtest)? Its error is naturally higher than v1's (2.88 % vs 2.44 % CV MAPE) because it forecasts further ahead with less information — comparing those two numbers would be comparing a 100 m and a 200 m time. Against the official forecast on the same hours it had 24.6 % lower MAE in a one-year retrospective backtest using measured weather, so it was promoted; rollback was `python -m src.models.registry --promote 1`. Its successor, v3, is the same D+1 model refit on its full training window (§7): 25.2 % lower MAE in a one-year retrospective backtest using measured weather (§7). Both figures are kept here as history: measured weather is information no real forecast has. Replayed with the weather forecast available at each issue, v3's training code gives 22.0 % lower MAE (§11).
 
@@ -292,7 +293,7 @@ Four limits remain (the numbers are run #7's):
 - **Which hours.** The new champion's scored hours, by the rule of the live record (§9): the latest issue made by its deadline, with an actual and an official forecast. The check waits for its first 7 complete Berlin target days, so the verdict comes about 9 days after a promotion. A day is complete when it is over and at least 90 % of its 23, 24 or 25 hours are scored; a day with late or missing forecasts is skipped, not counted, so the verdict always rests on about 7 × 24 hours. Only issues made after the promotion count, and the wait is measured from it (the promotion time recorded with the model export).
 - **Both champions are replayed.** The previous champion issued no forecasts after it was demoted, so its forecasts must be replayed. It is loaded from the database export (MLflow's model files do not survive the runner). For each issue of the new champion, the features are rebuilt from what that issue read: the per-city weather stored with the issue (§9), the load stamped at or before the issue time, and the calendar. The new champion is replayed from the same rebuilt features, and the verdict compares the two replays. Both models see the same inputs on the same hours; only the model differs. The new champion's live forecasts are not what is judged (next point).
 - **No leakage.**
-  1. A feature the horizon allows uses load at least 48 h old (D+1), and the live issue exists only because the forecast job accepted it, so every lag it needs is at or before that issue's latest actual.
+  1. A feature the horizon allows uses load at least 48 h old (D+1), so every lag is stamped before the issue. Usually the load of that hour was known then. The exception is a day forecast with estimated load: there the replay reads the real load, which came only after the issue. It is the same for both models and is used only to compare them (§17).
   2. The replay cuts load at the issue time anyway. A lag that would need later load is missing, and the hour is dropped, never filled.
   3. Weather comes only from the issue's own stored rows, never from `weather_hourly`, where the archive has since replaced the forecasts.
   4. Both models' training windows must end before the first scored hour, or the comparison is refused.
@@ -609,3 +610,87 @@ B was better in 9 of the 12 months of the cross-validation. Its full backtest ta
 - **On ordinary days the gain is small.** From 3 November to 21 December 2026, seven weeks without a holiday, there was none: the MAE was 1,589 MW with and without the inputs.
 - **The test years are not an independent test.** The inputs were chosen after looking at the three years to 7 November 2026, and most of the year of runs A and B lies in them. Only the days from 22 December 2026 on came later. Up to 28 December 02:00 UTC, the inputs lowered the MAE from 2,108 to 1,820 MW (official forecast: 1,828 MW). That is less than one week.
 - **Forecast weather was tested on one year only.** Runs A and B used the weather forecast of each morning. The tables over three years used measured weather, which a live forecast does not have.
+
+## 17. A forecast also when SMARD's load is late
+
+**The problem.** Each hour of tomorrow is forecast from the load 48 hours and 168 hours before it. When SMARD stopped publishing, the load 48 hours before was missing, the job refused to run, and the day was lost: 25 and 26 November and 4 December 2026 (§2).
+
+**What was considered.**
+- **Leave the 48-hour input empty.** LightGBM accepts that, but the model was never trained on it. In the test below its error was 3,560 MW, 70 % higher than the official forecast's.
+- **A second model without this input.** It works, but it is less accurate (table below), and it would have to be trained, checked and promoted next to the first one.
+- **Let the live model estimate the missing hours.** This is what was built.
+
+**How it works** (`missing_load_hours` and `estimate_load` in `src/serving/forecast.py`).
+- **When.** Only if load is missing that the forecast needs: the newest load is too old, or there is a hole. Holes of up to 3 hours are still interpolated first. If nothing is missing, the forecast is exactly the same as before.
+- **In steps of 48 hours.** First the model estimates the missing hours whose own inputs are known. Then it estimates the next ones from those estimates, and at last it forecasts tomorrow. Each estimate uses the training feature code and the weather stored for that hour, and no load younger than 48 hours before it.
+- **Only what is needed.** For tomorrow, the day 48 hours earlier is needed, then the same hours another 48 hours back, and so on. With load two days late, 43 hours are missing, but only 24 are estimated.
+- **The limit.** The load one week before every hour of tomorrow must be real. So the last hour of tomorrow is at most 168 hours after the newest load. On a normal morning it is about 43 hours after it, so the load can be about five days late. Beyond that the job refuses, as before.
+- **Never stored as load.** The estimates live only inside that forecast. `load_actual` and its history keep only SMARD's values.
+- **Its own name.** The forecast is stored with the horizon `d_plus_1_estimated` instead of `d_plus_1`, with the same deadline. No migration was needed. It is not a horizon a model can be trained or registered for.
+- **The retries.** The 05:40 run stores such a forecast at once. The runs at 07:40 and 09:40 UTC replace it with a normal one if the load has come and the deadline has not passed. Otherwise they do nothing.
+- **It counts.** It is scored and counted as on time like any other forecast, because it is what the system said on time. The dashboard says under the chart that the load was estimated.
+
+**How it was tested** (2 January 2027, on a local copy of the data, seed 42). For each of 360 mornings, the test pretended that SMARD had stopped 1 to 5 days earlier. The rules were strict:
+- The load was cut at the pretended newest hour before anything else. As a check, all later load was replaced by random numbers on 15 mornings (2,160 hours). Not one forecast changed.
+- The missing hours and the target day got only weather forecasts that were public by 05:40 UTC that morning (§11).
+- The training data ended before the newest hour. One model, trained on data up to 29 December 2025 with v4's training code and inputs, made all forecasts.
+- The forecasts come from the function the daily job uses, `make_day_ahead_forecast`.
+
+Average error (MAE) in MW. In brackets: how much lower it is than the official forecast's.
+
+| | 360 days, 4 January to 29 December 2026 | 140 of these days, with only first published load values |
+|---|---:|---:|
+| Official forecast | 2,100 | 1,923 |
+| Load on time | 1,533 (27.0 %) | 1,493 (22.4 %) |
+| **Load 1 day late, missing hours estimated** | **1,642 (21.8 %)** | **1,601 (16.8 %)** |
+| 2 days late | 1,679 (20.0 %) | 1,646 (14.4 %) |
+| 3 days late | 1,703 (18.9 %) | 1,675 (12.9 %) |
+| 4 days late | 1,712 (18.4 %) | 1,684 (12.5 %) |
+| 5 days late | 1,713 (18.4 %) | 1,685 (12.4 %) |
+| A separate model without the 48-hour load | 1,772 (15.6 %) | 1,726 (10.3 %) |
+| Same hour last week | 2,974 (41.6 % higher) | 2,721 (41.5 % higher) |
+
+**The right column is the closest to live.** Up to June 2026 only SMARD's corrected load exists, and it flatters the model (§11, limit 4). The 140 days are 14 July to 14 September and 14 October to 29 December 2026, where every load value is from before SMARD's late monthly correction (§15).
+
+**Two earlier years,** with the same rules, every second day, and only corrected load:
+
+| | Days | Load on time | 1 to 5 days late | Official forecast |
+|---|---:|---:|---:|---:|
+| 2024 | 173 | 1,464 MW | 1,518 to 1,582 MW | 1,844 MW |
+| 2025 | 179 | 1,408 MW | 1,485 to 1,551 MW | 1,930 MW |
+
+**The days that were really lost,** with a model trained up to 2 November 2026 and the weather forecasts of those mornings:
+
+| Target day | Newest load | With estimated load | Official forecast |
+|---|---|---:|---:|
+| 25 November 2026 | 23 November 09:00 UTC | 4,043 MW | 5,731 MW |
+| 26 November 2026 | 23 November 09:00 UTC | 3,268 MW | 4,001 MW |
+| 4 December 2026 | 2 December 15:00 UTC | 1,087 MW | 2,516 MW |
+
+**The limits of these numbers.**
+- **The gain after a long outage is uncertain.** With load 5 days late, the 95 % interval (blocks of 7 days) is 10.5 to 25.7 % on the 360 days, and 1.4 to 21.5 % on the 140 days.
+- **It is a replay, not a live record.** The system has not yet been scored on a live forecast with estimated load.
+- **One model per year.** Another model could give other numbers.
+- **The weather is a little too old.** For the missing hours, the live job has fresher weather than this test. That works against the model.
+- **An outage at a bad time is not tested separately,** for example over Christmas or during a cold spell.
+
+**No change for a normal morning.** Old and new code made the same forecasts on 363 mornings of 2026 (8,712 hours), bit for bit, with all their inputs.
+
+**The rehearsal** (2 January 2027, 14:47 UTC, on a copy of the local database with a newly trained model and a temporary MLflow store). SMARD really was down: its newest load was from 31 December 02:00 UTC. Only the clock was changed for the steps with a time, and the missing load was made up by hand.
+
+| Step | Result |
+|---|---|
+| The job, with the real clock | A forecast for 3 January with 24 estimated hours, stored as `d_plus_1_estimated`; late, because it was after noon |
+| The old code on the same data | `NoDataError`, no forecast |
+| 05:40 | The same forecast, 5.3 h before the deadline |
+| 07:40, load still missing | Nothing stored |
+| 08:40, only part of the load there | Nothing stored |
+| 09:40, all the load there | A normal forecast, `d_plus_1` |
+| 10:30 | Nothing stored |
+| Another copy: load complete at 11:05, after the deadline | Nothing stored, the first forecast stays |
+| The old dashboard and the old monitoring with such a forecast stored | Both stop with an error. After the SQL of the [runbook](operations.md#daily-timeline-utc), both work again |
+
+**What is not covered.**
+- **The check after a promotion reads later load on such days.** It rebuilds the forecasts of both models from the real load, which SMARD published only after the issue. It is the same load for both models and is used only to compare them (§12). If the load never comes, those hours are left out.
+- **The estimates are not kept.** An estimated forecast can be told apart by its name, but the estimated load hours and their weather are not stored, so it cannot be rebuilt exactly.
+- **An outage of about a week or more** still loses the day.

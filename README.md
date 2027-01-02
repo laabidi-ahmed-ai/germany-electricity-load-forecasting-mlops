@@ -90,7 +90,7 @@ Without `make`, use the commands in the [Makefile](Makefile). To run your own co
 ## Limits and next steps
 
 - The model knows the nationwide holidays and the days around them, but no regional holidays. When I repeated the backtest on my computer, the day it lost most against the official forecast was Corpus Christi, a holiday in some states only. Next: regional holidays.
-- The forecast needs fresh load from SMARD. 3 of the 30 days to 21 December had no forecast on time, each time because that load was late. The job now tries up to three times before noon, but a long outage still loses the day. Later: a fallback model that needs only older load.
+- The forecast needs load from SMARD. 3 of the 30 days to 21 December had no forecast on time, each time because that load was late. Since January 2027 the model estimates up to about five days of missing load itself. Such a forecast is less accurate, and after a longer outage there is none. Details: [late load](docs/engineering-log.md#17-a-forecast-also-when-smards-load-is-late).
 - It gives one number per hour. Later: prediction intervals, a deep-learning comparison, and separate forecasts for Germany's four grid areas.
 
 ## License and data

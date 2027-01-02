@@ -5,7 +5,8 @@
 * ``GET /forecast``        - compute the forecast now with the champion and the training
                              feature pipeline. ``?hours=1`` to ``24`` is a choice only for a
                              rolling champion (``day_ahead``): the current one forecasts all
-                             of tomorrow, so any value but 24 gets a 422
+                             of tomorrow, so any value but 24 gets a 422. ``horizon`` is
+                             ``d_plus_1_estimated`` if the model had to estimate late load
 * ``GET /forecast/latest`` - the most recently issued batch forecast from the DB (instant),
                              described by the model that issued it. The dashboard shows the
                              same forecast, but reads the database itself, not this API
@@ -51,6 +52,7 @@ from config.log import configure_logging
 from src.data import db
 from src.data.db import SOURCE_SMARD
 from src.data.weather_client import WeatherClient
+from src.features.horizons import ISSUE_HORIZONS
 from src.models.registry import CorruptBundleError, LoadedModel, load_champion
 from src.serving.forecast import (
     DAY_AHEAD_HOURS,
@@ -314,7 +316,11 @@ def forecast_points(forecast_mw: pd.Series) -> list[ForecastPoint]:
 
 class ForecastResponse(BaseModel):
     model: ModelInfo
-    horizon: str
+    horizon: str = Field(
+        examples=["d_plus_1"],
+        description="the model's horizon, or d_plus_1_estimated if SMARD's load was late and the "
+        "model estimated the missing hours first",
+    )
     issued_at: datetime
     last_actual_utc: datetime
     target_start_utc: datetime
@@ -465,7 +471,7 @@ def create_app(
         info = stored_model_info(state, latest)
         return ForecastResponse(
             model=info,
-            horizon=info.horizon,
+            horizon=str(latest["horizon"].iloc[0]),
             issued_at=latest["issued_at"].iloc[0].to_pydatetime(),
             last_actual_utc=last_actual.to_pydatetime(),
             target_start_utc=latest["timestamp_utc"].min().to_pydatetime(),
@@ -479,7 +485,7 @@ def create_app(
 def stored_model_info(state: AppState, issue: pd.DataFrame) -> ModelInfo:
     """The model that issued ``issue`` (one stored issue's rows), not the loaded one.
 
-    Name, version and horizon come from the stored rows; features from that version's
+    Name, version and the model's horizon come from the stored rows; features from that version's
     export (metadata only), or None when the export was pruned. ``alias`` is ``champion``
     only if that version is the DB champion now.
     """
@@ -496,7 +502,7 @@ def stored_model_info(state: AppState, issue: pd.DataFrame) -> ModelInfo:
         name=name,
         version=version,
         alias="champion" if is_champion else None,
-        horizon=str(issue["horizon"].iloc[0]),
+        horizon=ISSUE_HORIZONS[str(issue["horizon"].iloc[0])].name,
         n_features=None if features is None else len(features),
         features=features,
     )

@@ -22,7 +22,7 @@ The grid operators publish their own answer, the official day-ahead load forecas
 | When (UTC) | Job | What it does |
 |---|---|---|
 | Every hour | `ingest` | Reads the newest load, official forecast and weather, checks them and stores them |
-| 05:40, retries at 07:40 and 09:40 | `forecast` | Refreshes the data, then forecasts every hour of tomorrow, 00:00–24:00 Berlin time. A retry does nothing if the forecast exists |
+| 05:40, retries at 07:40 and 09:40 | `forecast` | Refreshes the data, then forecasts every hour of tomorrow, 00:00–24:00 Berlin time. If SMARD's load is late, the model estimates the missing hours first. A retry does nothing if a normal forecast exists; it replaces one made with estimated load as soon as the real load is there |
 | After `forecast`, once a day | `monitor-retrain` | Scores past days against the real load and the official forecast, checks for drift, and trains a new model only if a trigger fires |
 | On request | API | Returns the forecast (FastAPI) |
 | Always | Dashboard | Shows forecasts, accuracy, drift and every retraining decision (Streamlit) |
@@ -115,6 +115,8 @@ Every arrow is a scheduled job or an API call, and every part runs on a free tie
 
 **What a feature may know.** The forecast for tomorrow is normally issued at 05:40 UTC, when the newest known load is from about 04:00 UTC. Tomorrow's hours are 19 to 43 hours after that. So each hour of tomorrow is forecast only from load at least 48 hours before that hour, which also leaves 4 to 5 hours of slack for a late publication. One rule in `src/features/horizons.py` decides this by column name, for training and serving alike.
 
+**When the load is late.** If load is missing that the forecast needs, and the gap is longer than 3 hours, the model first estimates the missing hours itself, with the same features and the same 48-hour rule. Then it forecasts tomorrow as usual. No second model is needed. The estimates are never stored as load. The limit: the load one week before every hour of tomorrow must be real, so the last hour of tomorrow is at most 168 hours after the newest load. Beyond that the job refuses. Method and accuracy: [engineering log §17](engineering-log.md#17-a-forecast-also-when-smards-load-is-late).
+
 **The 23 features:**
 - load at the same hour 2 days ago and 1 week ago (2);
 - calendar in Berlin time: hour, weekday, month, day of year, weekend, nationwide public holiday, and sine and cosine of hour, weekday and month (12);
@@ -135,7 +137,7 @@ v4, live since 1 January 2027, is the first model with all 23. v3 and older mode
 
 Retraining here is a guarded pipeline, not online learning.
 
-- **Scoring.** Every issued forecast is kept. An hour is scored with the latest forecast issued by its deadline: 12:00 Berlin on the day before. A later one is never scored. The share of hours with an on-time forecast is tracked too ([log §9](engineering-log.md#9-every-issued-forecast-kept-only-on-time-forecasts-scored)).
+- **Scoring.** Every issued forecast is kept. An hour is scored with the latest forecast issued by its deadline: 12:00 Berlin on the day before. A later one is never scored. The share of hours with an on-time forecast is tracked too ([log §9](engineering-log.md#9-every-issued-forecast-kept-only-on-time-forecasts-scored)). A forecast made with estimated load is stored under its own horizon name, `d_plus_1_estimated`. It has the same deadline and counts like any other, because it is what the system said on time.
 - **Three triggers:**
   - *Error:* the 7-day MAPE is above 4.0 % and the official forecast did no better on the same hours, or it is above 8.0 % whatever the official forecast did. A week that is hard for both is not decay ([log §10](engineering-log.md#10-a-hard-week-is-not-decay-the-error-trigger-now-checks-the-official-forecast)).
   - *Official forecast:* over 30 days, the model's MAE is more than 15 % above the official forecast's.
@@ -143,7 +145,7 @@ Retraining here is a guarded pipeline, not online learning.
 - **Champion and challenger.** A fired trigger trains a challenger. It is compared with the champion on data that arrived after the champion's training period, up to 14 days. The challenger gets every feature that today's code builds for the horizon; the champion keeps the ones it was trained with. So this comparison also tests a new feature.
 - **Two gates.** The challenger replaces the champion only if its MAE is at least 3 % lower on that data **and** the cross-validation of its recipe beats every simple rule. The promoted model is that recipe refit on all data.
 - **Cooldown.** After a rejection, no new challenger for 7 days: daily retries of nearly the same comparison would sooner or later pass by luck.
-- **Check after promotion.** After 7 full days of live forecasts, both models are replayed on the same inputs. If the new one's MAE is more than 5 % higher, the old one is promoted back automatically, once.
+- **Check after promotion.** After 7 full days of live forecasts, both models are replayed on the same inputs. If the new one's MAE is more than 5 % higher, the old one is promoted back automatically, once. For a day forecast with estimated load, both replays read the real load that came later. It is the same for both models and is used only to compare them.
 - **By hand.** A model promoted by hand is never checked or rolled back by the system.
 - **Every decision** goes to MLflow, to the monitoring-events table and to the dashboard.
 

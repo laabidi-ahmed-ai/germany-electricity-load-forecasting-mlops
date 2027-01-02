@@ -30,7 +30,8 @@ and `runner:github` (or `runner:local` from a laptop — filter on `runner:githu
 | `forecast.age_hours` | ingest | hours since the latest model forecast was issued (a watchdog for the forecast job) |
 | `forecast.issued`, `forecast.hours`, `forecast.data_age_hours` | forecast | a forecast was stored; how many hours; how old the newest actual was at issue time |
 | `forecast.deadline_margin_hours` | forecast | hours from the issue to its deadline (D+1: 12:00 Berlin the day before); in winter about +5 for the 05:40 run, +3 and +1 for its retries, an hour less in summer; negative = too late to be scored |
-| `forecast.skipped` | forecast | a retry or a backup run found today's forecast already issued; normal several times a day |
+| `forecast.estimated_hours` | forecast | load hours the model had to estimate because SMARD's load was late; 0 for a normal forecast. Only the hours the forecast needs are estimated and counted: about 18 after one day without load, 24 after two, 67 after five. Sent with every stored forecast |
+| `forecast.skipped` | forecast | a retry or a backup run found today's forecast already issued, or could not replace one made with estimated load; normal several times a day |
 | `model.mape`, `official.mape`, `model.improvement_pct` (tag `window:7d|30d`) | monitor | live accuracy head-to-head |
 | `forecast.on_time_pct` (tag `window:7d|30d`) | monitor | share of the window's hours that had a forecast issued by its deadline (any model version); the rest were late or missing |
 | `drift.share` | monitor | share of monitored columns that drifted |
@@ -93,7 +94,9 @@ Why these nine:
 1. **Ingest stopped** — the external scheduler or the token broke; nothing else notices.
    No metrics at all for 3 h is itself the alert (the "no data" option).
 2. **Stale data** — ingest runs but SMARD stopped publishing (or a step keeps failing).
-   Normal freshness is 1–3 h, because SMARD publishes with a delay.
+   Normal freshness is 1–3 h, because SMARD publishes with a delay. This monitor is also the
+   alert for a SMARD outage: the forecast job stays green and estimates the missing load
+   (engineering log §17), so it does not alert by itself.
 3. **No forecast today** — the forecast is normally issued around 05:42 UTC; if the next one
    is missed, the ingest run at 06:20 UTC reports an age of ~24.6 h (warning) and the 07:20
    run ~25.6 h (alert). The hourly ingest reports this age, so the alert works even when
@@ -148,6 +151,9 @@ trigger fires. They are on the dashboard and in the events table. `retrain.cv_ga
 `retrain.cooldown` and `post_promotion.pending` are sent on every pass as 0 or 1, so a
 monitor added on them later recovers by itself.
 
+`forecast.estimated_hours` gets no monitor: monitor 2 reports the late load hours earlier, and a
+retry replaces the forecast when the load comes in time.
+
 `ingest.dropped_rows` gets no monitor either: the rest of the batch is stored, and later
 runs read the hour again. Neither does `ingest.corrected_hours`: corrections are normal, and
 the next night reads everything again. Several days without a value are a reason to read the log.
@@ -168,6 +174,7 @@ widgets (*Add widgets* → type → paste the query in the code editor):
 | Late load corrections (hours) | Timeseries (bars) | `max:germany_load.ingest.corrected_hours{runner:github}` |
 | Forecast age (h) | Query Value | `max:germany_load.forecast.age_hours{runner:github}` |
 | Forecast deadline margin (h) | Timeseries | `min:germany_load.forecast.deadline_margin_hours{runner:github}` |
+| Estimated load hours per forecast | Timeseries (bars) | `max:germany_load.forecast.estimated_hours{runner:github}` |
 | On-time forecasts (%) | Timeseries | `min:germany_load.forecast.on_time_pct{runner:github} by {window}` |
 | Drift share | Timeseries | `max:germany_load.drift.share{runner:github}` |
 | Rows ingested per step | Timeseries (bars) | `sum:germany_load.ingest.rows{runner:github} by {step}` |
